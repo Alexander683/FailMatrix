@@ -20,11 +20,35 @@ _NEXT_STEPS = {
     "possible flaky behavior": "Compare linked attempts and their logs.",
     "inconclusive": "Verify workflow compatibility and collect accessible logs.",
 }
+_ASSERTION = re.compile(
+    r"\bAssertionError\b|assertion (?:failed|error)|^assert\s", re.IGNORECASE
+)
+_TEST_ASSERTION_STEP = (
+    "Open the failed test and source frame to reproduce the assertion locally."
+)
+_TEST_LOG_STEP = (
+    "Inspect the failed test output in the linked job log for failure or abort details."
+)
 _CATEGORY_STEPS = {
     "repository_policy": "Check the PR against the reported repository rule.",
     "performance": "Repeat the benchmark on the same runner and check the threshold.",
-    "test": "Open the failed test and source frame to reproduce the assertion locally.",
 }
+
+
+def _has_trace_or_assertion(
+    stack_trace: Any, exception_type: str | None, message: str | None
+) -> bool:
+    if stack_trace:
+        return True
+    if exception_type and "AssertionError" in exception_type:
+        return True
+    return bool(message and _ASSERTION.search(message))
+
+
+def _category_step(category: str | None, *, has_trace_or_assertion: bool) -> str | None:
+    if category == "test":
+        return _TEST_ASSERTION_STEP if has_trace_or_assertion else _TEST_LOG_STEP
+    return _CATEGORY_STEPS.get(category or "")
 
 
 def build_report(
@@ -73,14 +97,26 @@ def build_report(
         if run["metadata"].get("conclusion") in FAILED and not latest_has_failed_check:
             failed_runs_without_checks += 1
     verdicts = payload["attribution"]["verdicts"]
-    group_categories = {group.group_id: group.category for group in grouping.groups}
+    group_advice = {}
+    for group in grouping.groups:
+        has_trace = group.category == "test" and any(
+            _has_trace_or_assertion(
+                result.stack_trace, result.exception_type, result.message
+            )
+            for occ in group.occurrences
+            if (result := classifications.get((occ.run_id, occ.attempt, occ.job_id)))
+            is not None
+        )
+        group_advice[group.group_id] = _category_step(
+            group.category, has_trace_or_assertion=has_trace
+        )
     for verdict in verdicts:
         verdict["recommended_next_step"] = _NEXT_STEPS[verdict["verdict"]]
         if verdict["verdict"] == "inconclusive" and attribution.base_sha is None:
             verdict["recommended_next_step"] = (
                 "Use the PR URL, if known, to find comparable base-revision results."
             )
-        advice = _CATEGORY_STEPS.get(group_categories.get(verdict["group_id"], ""))
+        advice = group_advice.get(verdict["group_id"])
         if advice and verdict["verdict"] in {"inconclusive", "suspected PR regression"}:
             verdict["recommended_next_step"] += " " + advice
 
@@ -241,14 +277,48 @@ def render_text(report: Report, *, markdown: bool = False) -> str:
             lines.extend(["", f"Next step: {recommendation}"])
 
     if grouping["ungrouped"]:
+        job_classifications: dict[JobKey, dict[str, Any]] = {}
+        if any(
+            item["occurrence"]["category"] == "test" for item in grouping["ungrouped"]
+        ):
+            for run in report.get("runs") or ():
+                run_id = run["metadata"]["id"]
+                for attempt in run.get("attempts") or ():
+                    number = attempt["number"]
+                    for job in attempt.get("jobs") or ():
+                        result = job.get("classification")
+                        if result is not None:
+                            job_classifications[
+                                (run_id, number, job["metadata"]["id"])
+                            ] = result
         lines.extend(
             ["", "## Ungrouped checks" if markdown else "Ungrouped checks", ""]
         )
         for item in grouping["ungrouped"]:
-            line = _occurrence_text(
-                item["occurrence"], inline, source, markdown=markdown
+            occurrence = item["occurrence"]
+            line = _occurrence_text(occurrence, inline, source, markdown=markdown)
+            has_trace = False
+            if occurrence["category"] == "test":
+                key = (
+                    occurrence["run_id"],
+                    occurrence["attempt"],
+                    occurrence["job_id"],
+                )
+                result = job_classifications.get(key)
+                has_trace = (
+                    _has_trace_or_assertion(
+                        result.get("stack_trace"),
+                        result.get("exception_type"),
+                        result.get("message"),
+                    )
+                    if result is not None
+                    else _has_trace_or_assertion(
+                        (), None, occurrence.get("evidence_excerpt")
+                    )
+                )
+            advice = _category_step(
+                occurrence["category"], has_trace_or_assertion=has_trace
             )
-            advice = _CATEGORY_STEPS.get(item["occurrence"]["category"])
             lines.append(
                 f"{line} · {inline(item['reason'].replace('_', ' '))}"
                 + (f" · {inline(advice)}" if advice else "")

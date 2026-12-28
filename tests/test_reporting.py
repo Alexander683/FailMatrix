@@ -287,3 +287,88 @@ def test_report_count_grammar(count, suffix, group_sizes, markdown):
             "## F1  test  2 occurrences" if markdown else "F1  test  2 occurrences"
         )
         assert heading in rendered.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("log", "verdict_name", "expected_snippet"),
+    [
+        (
+            "FAIL: //tests/pallas:pallas_shape_poly_test_tpu (Aborted)\n"
+            "INFO: Build completed, 1 test FAILED, 24240 total actions\n",
+            "inconclusive",
+            "Inspect the failed test output in the linked job log",
+        ),
+        (
+            "FAIL: //tests/pallas:pallas_shape_poly_test_tpu (Aborted)\n"
+            "INFO: Build completed, 1 test FAILED, 24240 total actions\n",
+            "suspected PR regression",
+            "Inspect the failed test output in the linked job log",
+        ),
+        (
+            "FAILED tests/test_cart.py::test_item - AssertionError: expected stock\n",
+            "inconclusive",
+            "Open the failed test and source frame to reproduce the assertion locally.",
+        ),
+        (
+            "FAILED tests/test_cart.py::test_item\n"
+            "Traceback (most recent call last):\n"
+            '  File "tests/test_cart.py", line 12, in test_item\n'
+            "RuntimeError: boom\n",
+            "suspected PR regression",
+            "Open the failed test and source frame to reproduce the assertion locally.",
+        ),
+    ],
+)
+def test_test_failure_advice_matches_available_trace_or_assertion(
+    log, verdict_name, expected_snippet
+):
+    metadata = {"id": 10, "head_sha": SHA, "workflow_id": 1, "name": "CI"}
+    job = Job(
+        {"id": 11, "name": "test", "status": "completed", "conclusion": "failure"},
+        "downloaded",
+        log,
+    )
+    attempt = Attempt(1, {"head_sha": SHA, "conclusion": "failure"}, [job])
+    evidence = Evidence(parse_target(URL), None, [Run(metadata, [attempt])])
+    grouping, classifications = group_failures(evidence)
+    verdict = Verdict(
+        grouping.groups[0].group_id,
+        verdict_name,
+        ["Base revision is unavailable."],
+        [],
+        [],
+    )
+    report = build_report(
+        evidence,
+        grouping,
+        classifications,
+        Attribution(None, None, [verdict], 0),
+        Redactor(),
+    )
+    step = report["attribution"]["verdicts"][0]["recommended_next_step"]
+    assert expected_snippet in step
+    if "linked job log" in expected_snippet:
+        assert "source frame" not in step
+        assert "assertion" not in step.lower()
+
+
+def test_ungrouped_aborted_test_does_not_suggest_missing_assertion():
+    metadata = {"id": 10, "head_sha": SHA, "workflow_id": 1, "name": "CI"}
+    job = Job(
+        {"id": 11, "name": "test", "status": "completed", "conclusion": "failure"},
+        "downloaded",
+        "FAIL: //tests/pallas:pallas_shape_poly_test_tpu (Aborted)\n",
+    )
+    attempt = Attempt(1, {"head_sha": "3" * 40, "conclusion": "failure"}, [job])
+    evidence = Evidence(parse_target(URL), None, [Run(metadata, [attempt])])
+    grouping, classifications = group_failures(evidence)
+    report = build_report(
+        evidence,
+        grouping,
+        classifications,
+        Attribution(None, None, [], grouping.ungrouped_occurrence_count),
+        Redactor(),
+    )
+    rendered = render_text(report)
+    assert "Inspect the failed test output in the linked job log" in rendered
+    assert "source frame" not in rendered
