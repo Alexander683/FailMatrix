@@ -171,3 +171,17 @@ def test_non_test_source_diagnostics_can_group():
     report, _ = group_failures(evidence(run))
     assert report.groups[0].category == "lint"
     assert report.groups[0].occurrence_count == 2
+
+
+def test_grouping_distinguishes_parameters_with_spaces_and_delimiters():
+    first = "tests/test_cli.py::test_arg[a - b]"
+    second = "tests/test_cli.py::test_arg[a b]"
+    jobs = [
+        failed_job(i, f"FAILED {node} - AssertionError: bad")
+        for i, node in enumerate((first, second, first), start=1)
+    ]
+    report, _ = group_failures(evidence(workflow(100, jobs)))
+    assert report.ungrouped_occurrence_count == 0
+    assert {
+        group.occurrences[0].test_id: group.occurrence_count for group in report.groups
+    } == {first: 2, second: 1}
