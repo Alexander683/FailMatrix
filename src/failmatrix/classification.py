@@ -18,7 +18,7 @@ _EXCEPTION = re.compile(
 )
 _PYTEST_PREFIX = re.compile(
     r"^(?:FAILED CONSISTENTLY:\s+|(?:FAILED|ERROR)\s+(?:\[\d+(?:\.\d+)?s\]\s+)?)"
-    r"([^\s\[\]]+)"
+    r"(\S+?::[^\s\[\]]+)"
 )
 _PYTEST_SEPARATOR = re.compile(r"\s+-\s+")
 _UNDERSCORES = re.compile(r"^_+\s+((?:test_|Test)\S.*?)\s+_+$")
@@ -181,9 +181,6 @@ def _pytest_summary(line: str) -> tuple[str, str | None] | None:
     prefix = _PYTEST_PREFIX.match(line)
     if not prefix:
         return None
-    path, _, test = prefix[1].partition("::")
-    if not path or not test:
-        return None
 
     # Parameter IDs can contain nested brackets and even the diagnostic separator.
     # Scan once so a truncated ID cannot be mistaken for a shorter test name.
@@ -194,8 +191,10 @@ def _pytest_summary(line: str) -> tuple[str, str | None] | None:
             if line[i] == "[":
                 depth += 1
             elif line[i] == "]":
-                depth -= 1
-                if depth == 0:
+                if depth > 1:
+                    depth -= 1
+                # A literal ] can occur inside an ID such as test_arg[a]b].
+                elif i + 1 == len(line) or _PYTEST_SEPARATOR.match(line, i + 1):
                     end = i + 1
                     break
         else:
@@ -211,9 +210,8 @@ def _pytest_summary(line: str) -> tuple[str, str | None] | None:
 
 
 def _test_matches(node: str, label: str) -> bool:
-    base, bracket, params = node.partition("[")
+    qualified, bracket, params = node.split("::", 1)[-1].partition("[")
     suffix = bracket + params
-    qualified = base.split("::", 1)[-1]
     return label in {
         node,
         qualified.replace("::", ".") + suffix,

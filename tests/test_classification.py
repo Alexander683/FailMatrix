@@ -135,6 +135,8 @@ def test_extracts_go_and_unittest_cases():
     "node",
     [
         "tests/test_cli.py::test_arg",
+        "tests/[v2]/test_cli.py::test_arg",
+        "tests/test_cli.py::test_arg[a]b]",
         "tests/test_cli.py::test_arg[a b]",
         "tests/test_cli.py::TestCLI::test_arg[a [b - c] d]",
         "tests/test_cli.py::test_arg[a - b]",
@@ -148,6 +150,14 @@ def test_pytest_summary_separates_node_from_diagnostic(node):
     assert result.test_ids == (node,)
     assert result.message == message
     assert result.exception_type == "AssertionError"
+
+
+def test_pytest_section_matches_a_bracketed_path_and_literal_closing_bracket():
+    node = "tests/[v2]/test_cli.py::TestCLI::test_arg[a]b c]"
+    log = f"___ TestCLI.test_arg[a]b c] ___\nE   AssertionError: bad\nFAILED {node}"
+    result = classify_log(log, "downloaded")
+    assert result.primary_test_id == node
+    assert result.test_ids == (node,)
 
 
 def test_timed_pytest_error_without_a_diagnostic_preserves_the_parameter():
