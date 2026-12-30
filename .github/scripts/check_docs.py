@@ -21,8 +21,10 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from urllib.parse import unquote
 
-_MD_LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+_INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(?:[^\n]|\n(?![ \t]*\n))*?(?<!`)\1(?!`)")
+_MD_LINK = re.compile(r"\[[^\]]*\]\((<[^>]+>|[^)]+)\)")
 _HTML_ATTR = re.compile(r'(?:href|src)="([^"]+)"')
 _HEADING = re.compile(r"^#{1,6}\s+(.+)$")
 _FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
@@ -51,7 +53,7 @@ def _strip_fenced_blocks(text: str) -> str:
 def _slugify(heading: str) -> str:
     slug = heading.strip().lower()
     slug = re.sub(r"[^\w\s-]", "", slug)
-    return re.sub(r"\s+", "-", slug)
+    return re.sub(r"\s", "-", slug)
 
 
 def _anchors(markdown: str) -> set[str]:
@@ -83,16 +85,19 @@ def validate_repo(root: Path) -> list[str]:
     for path in md_files:
         cleaned = _strip_fenced_blocks(path.read_text(encoding="utf-8"))
         rel = path.relative_to(root).as_posix()
+        cleaned = _INLINE_CODE.sub(" ", cleaned)
         links = [*_MD_LINK.findall(cleaned), *_HTML_ATTR.findall(cleaned)]
         for raw_link in links:
             target = raw_link.strip()
+            if target.startswith("<") and target.endswith(">"):
+                target = target[1:-1]
             if not target or target.startswith(("http://", "https://", "mailto:")):
                 continue
             file_part, has_hash, anchor = target.partition("#")
             if not file_part:
                 resolved = path.resolve()
             else:
-                resolved = (path.parent / file_part).resolve()
+                resolved = (path.parent / unquote(file_part)).resolve()
                 if not resolved.exists():
                     errors.append(f"{rel}: missing target '{raw_link}'")
                     continue
