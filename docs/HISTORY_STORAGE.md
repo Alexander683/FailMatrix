@@ -49,7 +49,12 @@ records only after confirmation. Undated records remain until the repository
 is forgotten. Forgetting removes the repository, including all its observations.
 SQLite secure deletion does not erase previous copies or backups.
 
-SQLite updates are transactional. A busy, foreign, corrupt, or unsupported
-database produces a history error. If saving fails, ingest still emits its
-normal report, writes the error to stderr, and exits with status 1. Back up
-an existing database before running a schema upgrade with `history init`.
+`ingest --save-history` checks an existing database before contacting GitHub.
+If the check fails, ingest writes the history error to stderr and exits with
+status 1 without producing a report. A missing database is created only when
+saving, after repository identity and visibility have been verified.
+
+SQLite updates are transactional. If saving fails after collection, ingest
+still emits its normal report, writes the error to stderr, and exits with
+status 1. Back up an existing database before running a schema upgrade with
+`history init`.

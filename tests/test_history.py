@@ -338,11 +338,61 @@ def test_cli_routes_filters_and_subcommands_without_implicit_storage(
     assert not SQLiteStore(path).query()
 
 
-@pytest.mark.parametrize("problem", ["unknown", "private", "storage"])
+@pytest.mark.parametrize(
+    ("problem", "reason"),
+    [
+        ("corrupt", "unavailable or invalid"),
+        ("foreign", "not a FailMatrix"),
+        ("newer", "newer"),
+    ],
+)
+def test_invalid_history_stops_ingest_before_github(
+    tmp_path, monkeypatch, problem, reason
+):
+    path = tmp_path / "history.sqlite"
+    if problem == "corrupt":
+        path.write_bytes(b"not sqlite")
+    elif problem == "foreign":
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE unrelated(x)")
+    else:
+        SQLiteStore(path).initialize()
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("PRAGMA user_version=99")
+    original = path.read_bytes()
+
+    def unexpected(*args):
+        pytest.fail("Invalid history should stop ingest before contacting GitHub")
+
+    monkeypatch.setattr(cli.GitHubClient, "repository_metadata", unexpected)
+    monkeypatch.setattr(cli.GitHubClient, "collect", unexpected)
+    res = CliRunner().invoke(
+        cli.app,
+        [
+            "ingest",
+            "--anonymous",
+            "--json",
+            "--save-history",
+            "--history-db",
+            str(path),
+            URL,
+        ],
+    )
+    assert res.exit_code == 1
+    assert res.stdout == ""
+    assert "History:" in res.stderr and reason in res.stderr
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("problem", ["unknown", "private", "busy"])
 def test_save_failure_preserves_cli_json_stdout(tmp_path, monkeypatch, problem):
     path = tmp_path / "history.sqlite"
-    if problem == "storage":
-        path.write_bytes(b"foreign file")
+    if problem == "busy":
+
+        def busy(self, repository, records):
+            raise HistoryError("History database is busy. Retry shortly.")
+
+        monkeypatch.setattr(SQLiteStore, "save", busy)
 
     def repo(self, target):
         if problem == "unknown":
@@ -372,5 +422,6 @@ def test_save_failure_preserves_cli_json_stdout(tmp_path, monkeypatch, problem):
     assert json.loads(res.stdout)["summary"]["failed_check_count"] == 1
     assert "History:" in res.stderr
     assert "unexpected token value" not in res.stderr
-    if problem != "storage":
-        assert not path.exists()
+    if problem == "busy":
+        assert "busy" in res.stderr
+    assert not path.exists()
