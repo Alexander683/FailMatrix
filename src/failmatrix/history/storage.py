@@ -18,6 +18,7 @@ from failmatrix.history.models import (
 
 _APPLICATION_ID = 0x464D4853
 _MIGRATIONS = ("001_initial.sql",)
+_HISTORY_TABLES = {"repositories", "runs", "attempts", "jobs", "occurrences"}
 
 
 def default_db() -> Path:
@@ -36,7 +37,11 @@ class SQLiteStore:
 
     @contextmanager
     def _connection(
-        self, *, write: bool = False, initialize: bool = False
+        self,
+        *,
+        write: bool = False,
+        initialize: bool = False,
+        allow_empty: bool = False,
     ) -> Iterator[sqlite3.Connection]:
         db = None
         try:
@@ -62,7 +67,7 @@ class SQLiteStore:
                 db.execute("BEGIN IMMEDIATE")
             else:
                 db.execute("BEGIN")
-            self._schema(db, initialize)
+            self._schema(db, initialize, allow_empty=allow_empty)
             yield db
             db.commit()
         except sqlite3.Error as error:
@@ -81,7 +86,7 @@ class SQLiteStore:
                 db.close()
 
     @staticmethod
-    def _schema(db: sqlite3.Connection, initialize: bool) -> None:
+    def _schema(db: sqlite3.Connection, initialize: bool, *, allow_empty: bool) -> None:
         app_id = db.execute("PRAGMA application_id").fetchone()[0]
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if app_id != _APPLICATION_ID:
@@ -90,6 +95,8 @@ class SQLiteStore:
                 and db.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
                 is None
             )
+            if empty and allow_empty and not initialize:
+                return
             if not (initialize and empty):
                 raise HistoryError("File is not a FailMatrix history database.")
             db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
@@ -120,10 +127,17 @@ class SQLiteStore:
             pass
 
     def status(self) -> int | None:
+        """Inspect existing history without initializing a missing or empty database."""
         if not self.path.exists():
             return None
-        with self._connection() as db:
-            return int(db.execute("PRAGMA user_version").fetchone()[0])
+        with self._connection(allow_empty=True) as db:
+            version = int(db.execute("PRAGMA user_version").fetchone()[0])
+            if version == 0:
+                return None
+            tables = db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            if not _HISTORY_TABLES.issubset(row[0] for row in tables):
+                raise HistoryError("History database is missing required tables.")
+            return version
 
     def save(self, repository: Repository, records: Iterable[AttemptRecord]) -> None:
         with self._connection(write=True, initialize=True) as db:

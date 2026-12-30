@@ -338,12 +338,55 @@ def test_cli_routes_filters_and_subcommands_without_implicit_storage(
     assert not SQLiteStore(path).query()
 
 
+def ingest_with_history(path):
+    return CliRunner().invoke(
+        cli.app,
+        [
+            "ingest",
+            "--anonymous",
+            "--json",
+            "--save-history",
+            "--history-db",
+            str(path),
+            URL,
+        ],
+    )
+
+
+@pytest.mark.parametrize("empty_sqlite", [False, True])
+def test_empty_history_is_initialized_only_when_saving(
+    tmp_path, monkeypatch, empty_sqlite
+):
+    path = tmp_path / "history.sqlite"
+    path.touch()
+    if empty_sqlite:
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("VACUUM")
+    original = path.read_bytes()
+
+    def repo(self, target):
+        assert path.read_bytes() == original
+        return {
+            "id": 123,
+            "full_name": REPO.slug,
+            "private": False,
+            "visibility": "public",
+        }
+
+    monkeypatch.setattr(cli.GitHubClient, "repository_metadata", repo)
+    monkeypatch.setattr(cli.GitHubClient, "collect", lambda self, target: sample())
+    res = ingest_with_history(path)
+    assert res.exit_code == 0
+    assert len(SQLiteStore(path).query()) == 2
+
+
 @pytest.mark.parametrize(
     ("problem", "reason"),
     [
         ("corrupt", "unavailable or invalid"),
         ("foreign", "not a FailMatrix"),
         ("newer", "newer"),
+        ("missing_table", "missing"),
     ],
 )
 def test_invalid_history_stops_ingest_before_github(
@@ -358,7 +401,10 @@ def test_invalid_history_stops_ingest_before_github(
     else:
         SQLiteStore(path).initialize()
         with closing(sqlite3.connect(path)) as db, db:
-            db.execute("PRAGMA user_version=99")
+            if problem == "newer":
+                db.execute("PRAGMA user_version=99")
+            else:
+                db.execute("ALTER TABLE repositories RENAME TO old_repositories")
     original = path.read_bytes()
 
     def unexpected(*args):
@@ -366,18 +412,7 @@ def test_invalid_history_stops_ingest_before_github(
 
     monkeypatch.setattr(cli.GitHubClient, "repository_metadata", unexpected)
     monkeypatch.setattr(cli.GitHubClient, "collect", unexpected)
-    res = CliRunner().invoke(
-        cli.app,
-        [
-            "ingest",
-            "--anonymous",
-            "--json",
-            "--save-history",
-            "--history-db",
-            str(path),
-            URL,
-        ],
-    )
+    res = ingest_with_history(path)
     assert res.exit_code == 1
     assert res.stdout == ""
     assert "History:" in res.stderr and reason in res.stderr
@@ -406,18 +441,7 @@ def test_save_failure_preserves_cli_json_stdout(tmp_path, monkeypatch, problem):
 
     monkeypatch.setattr(cli.GitHubClient, "collect", lambda self, target: sample())
     monkeypatch.setattr(cli.GitHubClient, "repository_metadata", repo)
-    res = CliRunner().invoke(
-        cli.app,
-        [
-            "ingest",
-            "--anonymous",
-            "--json",
-            "--save-history",
-            "--history-db",
-            str(path),
-            URL,
-        ],
-    )
+    res = ingest_with_history(path)
     assert res.exit_code == 1
     assert json.loads(res.stdout)["summary"]["failed_check_count"] == 1
     assert "History:" in res.stderr
