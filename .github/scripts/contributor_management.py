@@ -15,6 +15,7 @@
 
 """Handle trusted contributor workflow events. GitHub content is data."""
 
+import hashlib
 import json
 import os
 import re
@@ -22,7 +23,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 BOT = "github-actions[bot]"
 CONTEXT = "contributor-eligibility"
@@ -229,8 +230,8 @@ def assignment(api: GitHub, number: int, comment: dict[str, Any]) -> bool:
     return True
 
 
-def issue_references(body: str | None, repo: str) -> set[int]:
-    """Read explicit, same-repo references outside Markdown fences and comments."""
+def issue_links(body: str | None) -> set[tuple[str | None, int]]:
+    """Read explicit references outside Markdown fences and comments."""
     refs = set()
     fence = ""
     clean = re.sub(r"<!--[^\0]*?(?:-->|\Z)", "", body or "")
@@ -251,9 +252,16 @@ def issue_references(body: str | None, repo: str) -> set[int]:
                 if url
                 else slug
             )
-            if not target or target.casefold() == repo.casefold():
-                refs.add(int(number))
+            refs.add((target.casefold() if target else None, int(number)))
     return refs
+
+
+def issue_references(body: str | None, repo: str) -> set[int]:
+    return {
+        number
+        for target, number in issue_links(body)
+        if target in {None, repo.casefold()}
+    }
 
 
 def owner(api: GitHub, user: dict[str, Any]) -> bool:
@@ -285,32 +293,54 @@ def exception(api: GitHub, number: int) -> bool:
     return False
 
 
-def evaluate(api: GitHub, pulls: list[dict[str, Any]]) -> dict[int, tuple[bool, str]]:
-    outcomes: dict[int, tuple[bool, str]] = {}
+class Decision(NamedTuple):
+    passed: bool
+    reason: str
+    closure: str | None = None
+    duplicate: int | None = None
+
+
+def evaluate(api: GitHub, pulls: list[dict[str, Any]]) -> dict[int, Decision]:
+    outcomes: dict[int, Decision] = {}
     claimed: dict[int, int] = {}
     issues: dict[int, dict[str, Any]] = {}
     for pull in sorted(pulls, key=lambda item: item["number"]):
         number = pull["number"]
         user = pull["user"]
-        refs = issue_references(pull["body"], api.repo)
+        links = issue_links(pull["body"])
+        refs = {ref for target, ref in links if target in {None, api.repo.casefold()}}
+        unambiguous = len(links) == 1
         if owner(api, user) or (user["type"], user["login"]) == (
             "Bot",
             "dependabot[bot]",
         ):
-            outcomes[number] = True, "Repository owner or Dependabot."
+            outcomes[number] = Decision(True, "Repository owner or Dependabot.")
             for ref in refs:
                 claimed.setdefault(ref, number)
             continue
         try:
             if exception(api, number):
-                outcomes[number] = True, "Maintainer exception recorded in this PR."
+                outcomes[number] = Decision(
+                    True, "Maintainer exception recorded in this PR."
+                )
                 for ref in refs:
                     claimed.setdefault(ref, number)
                 continue
             if len(refs) != 1:
-                outcomes[number] = (
+                reason = "Add one same-repository issue using Fixes #NUMBER."
+                missing = not links and not re.search(
+                    r"#\s*\d|/issues/|\b(?:fixes|closes|resolves|issue:)\s*#",
+                    re.sub(r"<!--[^\0]*?(?:-->|\Z)", "", pull["body"] or ""),
+                    re.IGNORECASE,
+                )
+                outcomes[number] = Decision(
                     False,
-                    "Add one same-repository issue using Fixes #NUMBER.",
+                    reason,
+                    reason
+                    if missing
+                    else f"The referenced issue belongs to another repository. {reason}"
+                    if not refs and unambiguous
+                    else None,
                 )
                 continue
             ref = next(iter(refs))
@@ -318,22 +348,52 @@ def evaluate(api: GitHub, pulls: list[dict[str, Any]]) -> dict[int, tuple[bool, 
                 issues[ref] = api.request(f"issues/{ref}")
             issue = issues[ref]
             if issue["state"] != "open" or "pull_request" in issue:
-                outcomes[number] = False, f"#{ref} is not an open issue."
+                reason = f"#{ref} is not an open issue."
+                outcomes[number] = Decision(
+                    False,
+                    reason,
+                    f"{reason} Link an open issue assigned to you."
+                    if unambiguous
+                    else None,
+                )
             elif not human(user) or user["login"].casefold() not in assignees(issue):
-                outcomes[number] = (
+                current = [human(assignee) for assignee in issue["assignees"]]
+                closure = None
+                if not current:
+                    closure = (
+                        f"Issue #{ref} is unassigned. Comment `/assign` on #{ref} "
+                        "and wait for confirmation before opening or reopening your PR."
+                    )
+                elif all(current):
+                    names = ", ".join(
+                        f"@{login}" for login in sorted(filter(None, current))
+                    )
+                    closure = (
+                        f"Issue #{ref} is assigned to {names}. Ask a maintainer before "
+                        "taking over. The bot may release self-assignments after "
+                        "14 days of inactivity and at least one day of notice. Recent "
+                        "contributor activity or an open linked PR keeps it active."
+                    )
+                outcomes[number] = Decision(
                     False,
                     f"Ask to be assigned to #{ref} or comment /assign there.",
+                    closure if unambiguous else None,
                 )
             elif ref in claimed:
-                outcomes[number] = (
+                reason = f"PR #{claimed[ref]} is already addressing #{ref}."
+                outcomes[number] = Decision(
                     False,
-                    f"PR #{claimed[ref]} is already addressing #{ref}.",
+                    reason,
+                    f"{reason} Please coordinate there." if unambiguous else None,
+                    claimed[ref],
                 )
             else:
                 claimed[ref] = number
-                outcomes[number] = True, f"Author is assigned to open issue #{ref}."
+                outcomes[number] = Decision(
+                    True, f"Author is assigned to open issue #{ref}."
+                )
         except (RuntimeError, subprocess.TimeoutExpired):
-            outcomes[number] = (
+            outcomes[number] = Decision(
                 False,
                 "Could not verify issue or access. Ask a maintainer to recheck.",
             )
@@ -344,17 +404,73 @@ def open_pulls(api: GitHub) -> list[dict[str, Any]]:
     return api.request("pulls?state=open&per_page=100", paginate=True)
 
 
+def external(pull: dict[str, Any]) -> bool:
+    return bool(human(pull["user"])) and pull.get("author_association") in {
+        "NONE",
+        "FIRST_TIMER",
+        "FIRST_TIME_CONTRIBUTOR",
+        "CONTRIBUTOR",
+    }
+
+
+def close_ineligible(api: GitHub, pull: dict[str, Any], decision: Decision) -> None:
+    if not decision.closure or not external(pull):
+        return
+    number = pull["number"]
+    endpoint = f"pulls/{number}"
+
+    def confirmed() -> bool:
+        latest = api.request(endpoint)
+        if (
+            not external(latest)
+            or latest["state"] != "open"
+            or latest.get("locked")
+            or latest["base"]["ref"] != "main"
+            or latest["head"]["sha"] != pull["head"]["sha"]
+            or latest["body"] != pull["body"]
+        ):
+            return False
+        candidates = [latest]
+        if decision.duplicate is not None:
+            earlier = api.request(f"pulls/{decision.duplicate}")
+            if earlier["state"] != "open" or earlier["base"]["ref"] != "main":
+                return False
+            candidates.append(earlier)
+        return evaluate(api, candidates)[number] == decision
+
+    # The workflow serializes bot events. Recheck after announcing, in case a
+    # contributor or maintainer edited the PR or issue during the run.
+    digest = hashlib.sha256(decision.closure.encode()).hexdigest()
+    marker = f"<!-- failmatrix:eligibility-closure:{digest} -->"
+    try:
+        if not confirmed():
+            return
+        if not bot_marker(api.comments(number), marker):
+            api.comment(
+                number,
+                "This PR is currently ineligible and may be closed. "
+                f"{decision.closure}\n\n"
+                "Once the eligibility problem is resolved, reopen this PR. "
+                "Ask a maintainer if you need an exception.",
+                marker,
+            )
+        if confirmed():
+            api.request(endpoint, "PATCH", {"state": "closed"})
+    except (RuntimeError, subprocess.TimeoutExpired):
+        print(f"PR #{number}: Could not complete the verified closure.")
+
+
 def eligibility_statuses(
-    pulls: list[dict[str, Any]], outcomes: dict[int, tuple[bool, str]]
+    pulls: list[dict[str, Any]], outcomes: dict[int, Decision]
 ) -> dict[str, tuple[bool, str]]:
     # A status is scoped to a commit. An eligible sibling must not hide a failing PR.
     statuses: dict[str, tuple[bool, str]] = {}
     for pull in sorted(pulls, key=lambda item: item["number"]):
         number = pull["number"]
-        passed, reason = outcomes[number]
+        decision = outcomes[number]
         for sha in (pull["head"]["sha"], pull.get("merge_commit_sha")):
             if sha and _SHA.fullmatch(sha) and statuses.get(sha, (True, ""))[0]:
-                statuses[sha] = passed, f"PR #{number}: {reason}"
+                statuses[sha] = decision.passed, f"PR #{number}: {decision.reason}"
     return statuses
 
 
@@ -530,7 +646,24 @@ def run(
         elif comment["body"].strip().casefold() not in {"/assign", "/unassign"}:
             return
     pulls = [pr for pr in open_pulls(api) if pr["base"]["ref"] == "main"]
-    publish(api, eligibility_statuses(pulls, evaluate(api, pulls)), now)
+    outcomes = evaluate(api, pulls)
+    publish(api, eligibility_statuses(pulls, outcomes), now)
+    pr_number = None
+    issue_number = None
+    if event_name == "pull_request_target" and event.get("action") != "closed":
+        pr_number = event["pull_request"]["number"]
+    elif event_name in {"issue_comment", "issues"}:
+        item = event.get("issue", {})
+        if "pull_request" in item:
+            pr_number = item["number"]
+        elif event_name == "issues" or event.get("action") == "created":
+            issue_number = item.get("number")
+    for pr in pulls:
+        if pr["number"] == pr_number or (
+            issue_number is not None
+            and issue_number in issue_references(pr["body"], api.repo)
+        ):
+            close_ineligible(api, pr, outcomes[pr["number"]])
 
 
 def main() -> None:
