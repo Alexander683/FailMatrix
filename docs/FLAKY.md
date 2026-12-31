@@ -40,7 +40,7 @@ at most 1 MiB and 5,000 results. Extra or duplicate object keys are rejected.
 | `head_sha` | Exact 40-character lowercase commit SHA from the saved attempt. |
 | `context` | Exactly `runner_image`, `toolchain`, `dependency_digest`, and `selector`. Identify the actual runner image version and toolchain, hash the effective dependency lock or resolved dependency set with SHA-256, and record the test selector. Context strings are capped at 256 characters. |
 | `complete` | Boolean truthfully indicating whether the report covers the intended test selection. An incomplete report may contribute explicit outcomes only. |
-| `results` | Objects with exactly `test_id` and `outcome`. Use exact module-qualified test IDs including parameters (at most 512 characters). Outcomes are `passed`, `failed`, `skipped`, or `error`. |
+| `results` | Omit this field with `--junit`. Otherwise, supply an array of objects with exactly `test_id` and `outcome`. Use exact module-qualified test IDs including parameters (at most 512 characters). Outcomes are `passed`, `failed`, `skipped`, or `error`. |
 
 `--trust-source` records the operator's decision to trust the producer. GitHub
 metadata binds the report to an existing job and commit. It does not attest
@@ -71,37 +71,21 @@ def junit_nodeid(request, record_property):
     record_property("failmatrix_nodeid", request.node.nodeid)
 ```
 
-Create a header from the real job and context values above. Convert the local
-trusted XML into a manifest, retaining each explicit result. Leave
-`complete` false unless the producer verified coverage of the intended selection.
+Save a copy of the [sample manifest](../examples/flaky/test-results.json)
+as `header.json`. Fill in the IDs, commit and context for the job step you
+saved with `--save-history`. Remove the entire `results` field, even if the
+array is empty. Leave `complete` false unless the producer verified coverage
+of the intended selection.
 
-```python
-import json
-from pathlib import Path
-from xml.etree import ElementTree as ET
+Import the XML directly alongside the header for that same step:
 
-header = json.loads(Path("manifest-header.json").read_text(encoding="utf-8"))
-results = []
-for case in ET.parse("results.xml").iter("testcase"):
-    prop = case.find("./properties/property[@name='failmatrix_nodeid']")
-    if prop is None or not prop.get("value"):
-        continue
-    outcome = next(
-        (
-            value
-            for tag, value in (
-                ("error", "error"),
-                ("skipped", "skipped"),
-                ("failure", "failed"),
-            )
-            if case.find(tag) is not None
-        ),
-        "passed",
-    )
-    results.append({"test_id": prop.get("value"), "outcome": outcome})
-header.update(schema_version=1, complete=False, results=results)
-Path("results.json").write_text(json.dumps(header), encoding="utf-8")
+```sh
+failmatrix history import-test-results header.json --junit results.xml --trust-source
 ```
+
+With `--junit`, the importer reads outcomes from the XML. Each `testcase`
+needs exactly one nonempty `failmatrix_nodeid` property, which the fixture
+above records under `properties`. Duplicate node IDs are rejected.
 
 ## Interpretation
 
