@@ -48,6 +48,7 @@ def command(body, user=alice):
     ("body", "current", "method", "message"),
     [
         ("/assign", issue(), "POST", "Assigned to you"),
+        ("/assign", issue(alice), None, "already have this assignment"),
         ("/unassign", issue(alice, bob), "DELETE", "released"),
         ("/assign", issue(bob), None, "already assigned"),
         ("/assign", issue(state="closed"), None, "Choose an open issue"),
@@ -59,6 +60,9 @@ def command(body, user=alice):
         ),
         ("/unassign", issue(bob), None, "only release your own"),
         ("Can I work on this?", issue(), None, "Use `/assign`"),
+        ("I want to work on this issue..", issue(), None, "Use `/assign`"),
+        ("I'd like to take this issue", issue(), None, "Use `/assign`"),
+        ("Would you assign this to me please?", issue(), None, "Use `/assign`"),
     ],
 )
 def test_assignment(body, current, method, message):
@@ -147,7 +151,6 @@ def test_pr_eligibility_blocks_missing_invalid_and_duplicate_issues():
         False,
     ]
     assert "PR #4" in results[5][1]
-    assert MODULE["eligibility_statuses"](pulls, results)["a" * 40][0] is False
 
 
 def test_exception_requires_current_maintainer_access_and_can_be_revoked():
@@ -173,18 +176,26 @@ def test_exception_requires_current_maintainer_access_and_can_be_revoked():
 @pytest.mark.parametrize(
     ("body", "linked", "message"),
     [
-        ("<!-- Fixes #NUMBER -->", None, "Add one same-repository issue"),
+        ("<!-- Fixes #NUMBER -->", None, "Link a valid issue"),
         ("Fixes other/repo#7", None, "belongs to another repository"),
         ("Fixes #7", issue(state="closed"), "not an open issue"),
         ("Fixes #7", {**issue(), "pull_request": {}}, "not an open issue"),
-        ("Fixes #7", issue(), "Comment `/assign` on #7"),
-        ("Fixes #7", issue(bob), "assigned to @Bob"),
+        (
+            "Fixes #7",
+            issue(),
+            "Please comment `/assign` on issue [#7](https://github.com/owner/repo/issues/7)",
+        ),
+        (
+            "Fixes #7",
+            issue(bob),
+            "Issue [#7](https://github.com/owner/repo/issues/7) is assigned to @Bob",
+        ),
         ("Fixes #7", issue(alice), None),
         ("Fixes #7\nFixes #8", issue(), None),
         ("See #7 for context", issue(), None),
     ],
 )
-def test_external_closure_requires_a_confirmed_reason(body, linked, message):
+def test_warning_requires_a_confirmed_reason(body, linked, message):
     candidate = pull(42, body)
     api = Mock(repo="owner/repo")
     api.comments.return_value = []
@@ -192,20 +203,20 @@ def test_external_closure_requires_a_confirmed_reason(body, linked, message):
         candidate if path == "pulls/42" else linked
     )
     result = MODULE["evaluate"](api, [candidate])[42]
-    MODULE["close_ineligible"](api, candidate, result)
+    MODULE["warn_ineligible"](api, candidate, result)
+    assert not any(len(call.args) > 1 for call in api.request.call_args_list)
     if message:
-        assert message in api.comment.call_args.args[1]
-        assert api.request.call_args.args == ("pulls/42", "PATCH", {"state": "closed"})
+        comment = api.comment.call_args.args[1]
+        assert "Contributor eligibility warning" in comment
+        assert message in comment
         if linked == issue(bob):
-            comment = api.comment.call_args.args[1]
             assert "14 days" in comment and "open linked PR" in comment
             assert "Recent contributor activity" in comment
     else:
         api.comment.assert_not_called()
-        assert not any(len(call.args) > 1 for call in api.request.call_args_list)
 
 
-def test_duplicate_is_rechecked_and_comment_is_deduplicated():
+def test_duplicate_warning_is_rechecked_and_deduplicated():
     earlier, candidate = pull(41, "Fixes #7"), pull(42, "Fixes #7")
     api = Mock(repo="owner/repo")
     api.comments.return_value = []
@@ -215,24 +226,23 @@ def test_duplicate_is_rechecked_and_comment_is_deduplicated():
         "issues/7": issue(alice),
     }[path]
     result = MODULE["evaluate"](api, [earlier, candidate])[42]
-    MODULE["close_ineligible"](api, candidate, result)
+    MODULE["warn_ineligible"](api, candidate, result)
     assert "PR #41 is already addressing #7" in api.comment.call_args.args[1]
+    assert not any(len(call.args) > 1 for call in api.request.call_args_list)
     api.comments.return_value = [
         {
             "user": {"login": "github-actions[bot]"},
             "body": api.comment.call_args.args[2],
         }
     ]
-    MODULE["close_ineligible"](api, candidate, result)
-    api.comment.assert_called_once()
-    earlier["state"] = "closed"
     api.request.reset_mock()
-    MODULE["close_ineligible"](api, candidate, result)
-    assert not any(len(call.args) > 1 for call in api.request.call_args_list)
+    MODULE["warn_ineligible"](api, candidate, result)
+    api.comment.assert_called_once()
+    api.request.assert_not_called()
 
 
 @pytest.mark.parametrize("change", ["error", "exception", "assigned", "comment-failed"])
-def test_closure_stops_when_the_comment_or_fresh_verification_changes(change):
+def test_warning_stops_when_fresh_verification_or_comments_fail(change):
     api = Mock(repo="owner/repo")
     candidate = pull(42, "Fixes #7")
     api.comments.return_value = []
@@ -241,70 +251,91 @@ def test_closure_stops_when_the_comment_or_fresh_verification_changes(change):
     )
     result = MODULE["evaluate"](api, [candidate])[42]
 
-    def after_comment(*args):
-        if change == "error":
-            api.request.side_effect = RuntimeError("temporary failure")
-        elif change == "exception":
-            api.comments.return_value = [
-                {
-                    "body": "/eligibility-exception Approved",
-                    "user": {"type": "User", "login": "owner"},
-                }
-            ]
-        elif change == "assigned":
-            api.request.side_effect = lambda path, *args: (
-                candidate if path == "pulls/42" else issue(alice)
-            )
-        else:
-            raise RuntimeError("comment could not be posted")
+    if change == "error":
+        api.request.side_effect = RuntimeError("temporary failure")
+    elif change == "exception":
+        api.comments.return_value = [
+            {
+                "body": "/eligibility-exception Approved",
+                "user": {"type": "User", "login": "owner"},
+            }
+        ]
+    elif change == "assigned":
+        api.request.side_effect = lambda path, *args: (
+            candidate if path == "pulls/42" else issue(alice)
+        )
+    else:
+        api.comment.side_effect = RuntimeError("comment could not be posted")
 
-    api.comment.side_effect = after_comment
-    MODULE["close_ineligible"](api, candidate, result)
-    api.comment.assert_called_once()
+    MODULE["warn_ineligible"](api, candidate, result)
     assert not any(len(call.args) > 1 for call in api.request.call_args_list)
+    if change == "comment-failed":
+        api.comment.assert_called_once()
+    else:
+        api.comment.assert_not_called()
 
 
-def test_api_failure_and_repository_collaborator_stay_open():
+def test_api_failure_skips_warning_and_never_closes_prs():
     api = Mock(repo="owner/repo")
     api.comments.return_value = []
     api.request.side_effect = RuntimeError("404 or temporary API failure")
     candidate = pull(42, "Fixes #7")
     result = MODULE["evaluate"](api, [candidate])[42]
-    assert not result.passed and result.closure is None
-    MODULE["close_ineligible"](api, candidate, result)
-    collaborator = {**pull(43, None), "author_association": "COLLABORATOR"}
-    result = MODULE["evaluate"](api, [collaborator])[43]
-    MODULE["close_ineligible"](api, collaborator, result)
+    assert not result.passed and result.warning is None
+    MODULE["warn_ineligible"](api, candidate, result)
     api.comment.assert_not_called()
+    assert not any(len(call.args) > 1 for call in api.request.call_args_list)
 
 
 @pytest.mark.parametrize(
-    ("action", "resolved"),
-    [("reopened", False), ("reopened", True), ("unassigned", False)],
+    ("event_name", "action", "resolved"),
+    [
+        ("pull_request_target", "reopened", False),
+        ("pull_request_target", "reopened", True),
+        ("issues", "unassigned", False),
+        ("push", None, False),
+    ],
 )
-def test_reopening_and_assignment_events_recheck_only_the_relevant_pr(action, resolved):
+def test_events_warn_open_ineligible_prs_without_closing(event_name, action, resolved):
     candidate, unrelated = pull(42, "Fixes #7"), pull(43, "Fixes #8", sha="b" * 40)
     api = Mock(repo="owner/repo")
     api.comments.return_value = []
     api.request.side_effect = lambda path, *args, **kwargs: {
         "pulls?state=open&per_page=100": [candidate, unrelated],
         "pulls/42": candidate,
+        "pulls/43": unrelated,
         "issues/7": issue(alice) if resolved else issue(),
         "issues/8": issue(),
-        "commits/" + "a" * 40 + "/status": {"statuses": []},
-        "commits/" + "b" * 40 + "/status": {"statuses": []},
-        "statuses/" + "a" * 40: {},
-        "statuses/" + "b" * 40: {},
     }[path]
     event = {"action": action, "issue": {"number": 7}, "pull_request": candidate}
-    kind = "pull_request_target" if action == "reopened" else "issues"
-    MODULE["run"](api, "eligibility", kind, event, datetime(2026, 1, 30, tzinfo=UTC))
-    if resolved:
+    MODULE["run"](
+        api, "eligibility", event_name, event, datetime(2026, 1, 30, tzinfo=UTC)
+    )
+    assert not any("PATCH" in call.args for call in api.request.call_args_list)
+    warned = [call.args[0] for call in api.comment.call_args_list]
+    expected = [43] if resolved else [42, 43]
+    assert warned == expected
+    if not resolved:
+        assert (
+            "[#7](https://github.com/owner/repo/issues/7)"
+            in api.comment.call_args_list[0].args[1]
+        )
+        # Re-running the same event must not duplicate existing warning comments.
+        markers = {
+            call.args[0]: [
+                {
+                    "user": {"login": "github-actions[bot]"},
+                    "body": call.args[2],
+                }
+            ]
+            for call in api.comment.call_args_list
+        }
+        api.comments.side_effect = lambda num: markers.get(num, [])
+        api.comment.reset_mock()
+        MODULE["run"](
+            api, "eligibility", event_name, event, datetime(2026, 1, 30, tzinfo=UTC)
+        )
         api.comment.assert_not_called()
-        assert not any("PATCH" in call.args for call in api.request.call_args_list)
-    else:
-        assert api.request.call_args.args == ("pulls/42", "PATCH", {"state": "closed"})
-        api.comment.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -380,7 +411,7 @@ def test_stale_unassign_cannot_remove_a_new_claim():
     assert all(len(call.args) == 1 for call in api.request.call_args_list)
 
 
-def test_eligibility_refreshes_after_assignment_changes_and_skips_old_status():
+def test_eligibility_warnings_stop_after_assignment_without_posting_statuses():
     api = Mock(repo="owner/repo")
     candidate = {
         **pull(42, "Fixes #7"),
@@ -390,37 +421,28 @@ def test_eligibility_refreshes_after_assignment_changes_and_skips_old_status():
     saved = {}
 
     def request(path, method="GET", body=None, **kwargs):
+        assert method == "GET"
+        assert "statuses/" not in path and not path.endswith("/status")
         if path == "pulls?state=open&per_page=100":
             return [candidate]
-        if path == "issues/7":
-            return issue(alice) if saved else issue()
-        if path.startswith("commits/"):
-            sha = path.split("/")[1]
-            if sha not in states:
-                return {"statuses": []}
-            return {"statuses": [states[sha]]}
-        assert method == "POST" and path.startswith("statuses/")
-        assert body["context"] == "contributor-eligibility"
-        states[path.split("/")[1]] = {
-            **body,
-            "creator": {"login": "github-actions[bot]"},
-            "created_at": "2026-01-30T00:00:00Z",
-        }
+        if path == "pulls/42":
+            return candidate
+        assert path == "issues/7"
+        return issue(alice) if saved else issue()
 
-    states = {}
     api.comments.return_value = []
     api.request.side_effect = request
     now = datetime(2026, 1, 30, tzinfo=UTC)
     recheck = MODULE["run"]
     recheck(api, "eligibility", "issues", {"action": "unassigned"}, now)
-    assert {item["state"] for item in states.values()} == {"failure"}
+    api.comment.assert_called_once()
+    assert (
+        "[#7](https://github.com/owner/repo/issues/7)" in api.comment.call_args.args[1]
+    )
+    api.comment.reset_mock()
     saved["assignment"] = True
     recheck(api, "eligibility", "issues", {"action": "assigned"}, now)
-    assert {item["state"] for item in states.values()} == {"success"}
-    assert set(states) == {"a" * 40, "b" * 40}
-    api.request.reset_mock()
-    recheck(api, "eligibility", "issues", {"action": "assigned"}, now)
-    assert all(len(call.args) == 1 for call in api.request.call_args_list)
+    api.comment.assert_not_called()
 
 
 def test_management_workflow_only_checks_out_trusted_main():
@@ -433,7 +455,7 @@ def test_management_workflow_only_checks_out_trusted_main():
     jobs = workflow["jobs"]
     assert jobs["assignments"]["permissions"]["issues"] == "write"
     assert "statuses" not in jobs["assignments"]["permissions"]
-    assert jobs["eligibility"]["permissions"]["statuses"] == "write"
+    assert "statuses" not in jobs["eligibility"]["permissions"]
     assert jobs["eligibility"]["permissions"]["issues"] == "read"
     assert jobs["eligibility"]["permissions"]["pull-requests"] == "write"
     for job in jobs.values():

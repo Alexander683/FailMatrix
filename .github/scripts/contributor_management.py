@@ -26,14 +26,15 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 BOT = "github-actions[bot]"
-CONTEXT = "contributor-eligibility"
 ELIGIBLE_LABELS = {"good first issue", "help wanted"}
 BLOCKED_LABELS = {"duplicate", "invalid", "wontfix", "question", "blocked"}
 _LOGIN = re.compile(r"[A-Za-z0-9-]{1,39}")
 _REQUEST = re.compile(
-    r"(?:please assign (?:this|me)|assign (?:this to )?me|"
-    r"(?:can|could|may) i (?:work on|take|claim) (?:this|it))"
-    r"(?: issue)?[?.!]?",
+    r"(?:(?:please |(?:can|could|would) you )?assign "
+    r"(?:me(?: this issue)?|(?:this(?: issue)?|it)(?: to me)?)|"
+    r"(?:(?:can|could|may) i|i (?:want|would like) to|i['’]d like to) "
+    r"(?:work on|take|claim) (?:this(?: issue)?|it))"
+    r"(?:,? please)?[?.!]*",
     re.IGNORECASE,
 )
 _ISSUE_REF = re.compile(
@@ -42,7 +43,6 @@ _ISSUE_REF = re.compile(
     r"([1-9][0-9]{0,9})\.?\s*$",
     re.IGNORECASE,
 )
-_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 class GitHub:
@@ -296,7 +296,7 @@ def exception(api: GitHub, number: int) -> bool:
 class Decision(NamedTuple):
     passed: bool
     reason: str
-    closure: str | None = None
+    warning: str | None = None
     duplicate: int | None = None
 
 
@@ -328,6 +328,10 @@ def evaluate(api: GitHub, pulls: list[dict[str, Any]]) -> dict[int, Decision]:
                 continue
             if len(refs) != 1:
                 reason = "Add one same-repository issue using Fixes #NUMBER."
+                instruction = (
+                    "Link a valid issue in this repository using `Fixes #<number>` "
+                    "on its own line and obtain assignment to that issue."
+                )
                 missing = not links and not re.search(
                     r"#\s*\d|/issues/|\b(?:fixes|closes|resolves|issue:)\s*#",
                     re.sub(r"<!--[^\0]*?(?:-->|\Z)", "", pull["body"] or ""),
@@ -336,9 +340,12 @@ def evaluate(api: GitHub, pulls: list[dict[str, Any]]) -> dict[int, Decision]:
                 outcomes[number] = Decision(
                     False,
                     reason,
-                    reason
+                    instruction
                     if missing
-                    else f"The referenced issue belongs to another repository. {reason}"
+                    else (
+                        "The referenced issue belongs to another repository. "
+                        f"{instruction}"
+                    )
                     if not refs and unambiguous
                     else None,
                 )
@@ -358,26 +365,29 @@ def evaluate(api: GitHub, pulls: list[dict[str, Any]]) -> dict[int, Decision]:
                 )
             elif not human(user) or user["login"].casefold() not in assignees(issue):
                 current = [human(assignee) for assignee in issue["assignees"]]
-                closure = None
+                issue_link = f"[#{ref}](https://github.com/{api.repo}/issues/{ref})"
+                warning = None
                 if not current:
-                    closure = (
-                        f"Issue #{ref} is unassigned. Comment `/assign` on #{ref} "
-                        "and wait for confirmation before opening or reopening your PR."
+                    warning = (
+                        f"Thanks for contributing! Please comment `/assign` on issue "
+                        f"{issue_link} and wait until you are assigned before "
+                        "proceeding with this pull request."
                     )
                 elif all(current):
                     names = ", ".join(
                         f"@{login}" for login in sorted(filter(None, current))
                     )
-                    closure = (
-                        f"Issue #{ref} is assigned to {names}. Ask a maintainer before "
-                        "taking over. The bot may release self-assignments after "
-                        "14 days of inactivity and at least one day of notice. Recent "
-                        "contributor activity or an open linked PR keeps it active."
+                    warning = (
+                        f"Issue {issue_link} is assigned to {names}. Ask a maintainer "
+                        "before taking over. The bot may release self-assignments "
+                        "after 14 days of inactivity and at least one day of notice. "
+                        "Recent contributor activity or an open linked PR keeps it "
+                        "active."
                     )
                 outcomes[number] = Decision(
                     False,
                     f"Ask to be assigned to #{ref} or comment /assign there.",
-                    closure if unambiguous else None,
+                    warning if unambiguous else None,
                 )
             elif ref in claimed:
                 reason = f"PR #{claimed[ref]} is already addressing #{ref}."
@@ -404,17 +414,8 @@ def open_pulls(api: GitHub) -> list[dict[str, Any]]:
     return api.request("pulls?state=open&per_page=100", paginate=True)
 
 
-def external(pull: dict[str, Any]) -> bool:
-    return bool(human(pull["user"])) and pull.get("author_association") in {
-        "NONE",
-        "FIRST_TIMER",
-        "FIRST_TIME_CONTRIBUTOR",
-        "CONTRIBUTOR",
-    }
-
-
-def close_ineligible(api: GitHub, pull: dict[str, Any], decision: Decision) -> None:
-    if not decision.closure or not external(pull):
+def warn_ineligible(api: GitHub, pull: dict[str, Any], decision: Decision) -> None:
+    if not decision.warning or not human(pull["user"]):
         return
     number = pull["number"]
     endpoint = f"pulls/{number}"
@@ -422,7 +423,7 @@ def close_ineligible(api: GitHub, pull: dict[str, Any], decision: Decision) -> N
     def confirmed() -> bool:
         latest = api.request(endpoint)
         if (
-            not external(latest)
+            not human(latest["user"])
             or latest["state"] != "open"
             or latest.get("locked")
             or latest["base"]["ref"] != "main"
@@ -438,40 +439,19 @@ def close_ineligible(api: GitHub, pull: dict[str, Any], decision: Decision) -> N
             candidates.append(earlier)
         return evaluate(api, candidates)[number] == decision
 
-    # The workflow serializes bot events. Recheck after announcing, in case a
-    # contributor or maintainer edited the PR or issue during the run.
-    digest = hashlib.sha256(decision.closure.encode()).hexdigest()
-    marker = f"<!-- failmatrix:eligibility-closure:{digest} -->"
+    # The workflow serializes bot events. Recheck after reading comments, in
+    # case a contributor or maintainer edited the PR or issue during the run.
+    digest = hashlib.sha256(decision.warning.encode()).hexdigest()
+    marker = f"<!-- failmatrix:eligibility-warning:{digest} -->"
     try:
-        if not confirmed():
-            return
-        if not bot_marker(api.comments(number), marker):
+        if not bot_marker(api.comments(number), marker) and confirmed():
             api.comment(
                 number,
-                "This PR is currently ineligible and may be closed. "
-                f"{decision.closure}\n\n"
-                "Once the eligibility problem is resolved, reopen this PR. "
-                "Ask a maintainer if you need an exception.",
+                f"**Contributor eligibility warning**\n\n{decision.warning}",
                 marker,
             )
-        if confirmed():
-            api.request(endpoint, "PATCH", {"state": "closed"})
     except (RuntimeError, subprocess.TimeoutExpired):
-        print(f"PR #{number}: Could not complete the verified closure.")
-
-
-def eligibility_statuses(
-    pulls: list[dict[str, Any]], outcomes: dict[int, Decision]
-) -> dict[str, tuple[bool, str]]:
-    # A status is scoped to a commit. An eligible sibling must not hide a failing PR.
-    statuses: dict[str, tuple[bool, str]] = {}
-    for pull in sorted(pulls, key=lambda item: item["number"]):
-        number = pull["number"]
-        decision = outcomes[number]
-        for sha in (pull["head"]["sha"], pull.get("merge_commit_sha")):
-            if sha and _SHA.fullmatch(sha) and statuses.get(sha, (True, ""))[0]:
-                statuses[sha] = decision.passed, f"PR #{number}: {decision.reason}"
-    return statuses
+        print(f"PR #{number}: Could not publish the eligibility warning.")
 
 
 def moment(value: str) -> datetime:
@@ -570,40 +550,6 @@ def inactivity(
     return True
 
 
-def publish(api: GitHub, statuses: dict[str, tuple[bool, str]], now: datetime) -> None:
-    errors = 0
-    for sha, (passed, description) in sorted(
-        statuses.items(), key=lambda item: item[1]
-    ):
-        state = "success" if passed else "failure"
-        description = description[:140]
-        try:
-            prior = api.request(f"commits/{sha}/status")["statuses"]
-            latest = next((item for item in prior if item["context"] == CONTEXT), None)
-            if (
-                latest
-                and (latest.get("creator") or {}).get("login") == BOT
-                and latest["state"] == state
-                and latest["description"] == description
-                and now - moment(latest["created_at"]) < timedelta(days=1)
-            ):
-                continue
-            api.request(
-                f"statuses/{sha}",
-                "POST",
-                {
-                    "state": state,
-                    "context": CONTEXT,
-                    "description": description,
-                    "target_url": f"https://github.com/{api.repo}/blob/main/CONTRIBUTING.md",
-                },
-            )
-        except (RuntimeError, subprocess.TimeoutExpired):
-            errors += 1
-    if errors:
-        raise RuntimeError("Some eligibility statuses could not be published.")
-
-
 def run(
     api: GitHub, mode: str, event_name: str, event: dict[str, Any], now: datetime
 ) -> None:
@@ -647,23 +593,8 @@ def run(
             return
     pulls = [pr for pr in open_pulls(api) if pr["base"]["ref"] == "main"]
     outcomes = evaluate(api, pulls)
-    publish(api, eligibility_statuses(pulls, outcomes), now)
-    pr_number = None
-    issue_number = None
-    if event_name == "pull_request_target" and event.get("action") != "closed":
-        pr_number = event["pull_request"]["number"]
-    elif event_name in {"issue_comment", "issues"}:
-        item = event.get("issue", {})
-        if "pull_request" in item:
-            pr_number = item["number"]
-        elif event_name == "issues" or event.get("action") == "created":
-            issue_number = item.get("number")
     for pr in pulls:
-        if pr["number"] == pr_number or (
-            issue_number is not None
-            and issue_number in issue_references(pr["body"], api.repo)
-        ):
-            close_ineligible(api, pr, outcomes[pr["number"]])
+        warn_ineligible(api, pr, outcomes[pr["number"]])
 
 
 def main() -> None:
