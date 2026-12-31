@@ -458,6 +458,7 @@ def test_empty_history_query_still_requires_initialization(tmp_path):
         ("corrupt", "unavailable or invalid"),
         ("foreign", "not a FailMatrix"),
         ("newer", "newer"),
+        ("dangling_link", "unavailable or invalid"),
         ("missing_table", "missing"),
         ("missing_v2_table", "missing"),
         ("missing_v3_table", "missing"),
@@ -472,6 +473,13 @@ def test_invalid_history_stops_ingest_before_github(
     elif problem == "foreign":
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("CREATE TABLE unrelated(x)")
+    elif problem == "dangling_link":
+        try:
+            path.symlink_to(tmp_path / "missing.sqlite")
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                pytest.skip("Creating symlinks requires Windows privileges")
+            raise
     else:
         SQLiteStore(path).initialize()
         with closing(sqlite3.connect(path)) as db, db:
@@ -484,7 +492,7 @@ def test_invalid_history_stops_ingest_before_github(
                     "missing_v3_table": "pr_revisions",
                 }[problem]
                 db.execute(f"ALTER TABLE {table} RENAME TO old_{table}")
-    original = path.read_bytes()
+    original = None if path.is_symlink() else path.read_bytes()
 
     def unexpected(*args):
         pytest.fail("Invalid history should stop ingest before contacting GitHub")
@@ -495,7 +503,10 @@ def test_invalid_history_stops_ingest_before_github(
     assert res.exit_code == 1
     assert res.stdout == ""
     assert "History:" in res.stderr and reason in res.stderr
-    assert path.read_bytes() == original
+    if problem == "dangling_link":
+        assert path.is_symlink() and not path.exists()
+    else:
+        assert path.read_bytes() == original
 
 
 @pytest.mark.parametrize("problem", ["unknown", "private", "busy"])

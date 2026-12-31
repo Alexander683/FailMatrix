@@ -165,8 +165,13 @@ class SQLiteStore:
 
     def preflight(self) -> None:
         """Validate history for a later save without creating or migrating it."""
-        if not self.path.exists():
+        # A dangling link occupies the path even though its target is missing.
+        try:
+            self.path.lstat()
+        except FileNotFoundError:
             return
+        except OSError:
+            raise HistoryError("History database is unavailable or invalid.") from None
         with self._connection(allow_empty=True) as db:
             version = int(db.execute("PRAGMA user_version").fetchone()[0])
             if version == 0:
