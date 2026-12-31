@@ -443,11 +443,151 @@ def test_cli_routes_filters_and_subcommands_without_implicit_storage(
     assert not SQLiteStore(path).query()
 
 
-@pytest.mark.parametrize("problem", ["unknown", "private", "storage"])
+def ingest_with_history(path):
+    return CliRunner().invoke(
+        cli.app,
+        [
+            "ingest",
+            "--anonymous",
+            "--json",
+            "--save-history",
+            "--history-db",
+            str(path),
+            URL,
+        ],
+    )
+
+
+@pytest.mark.parametrize("empty_sqlite", [False, True])
+def test_empty_history_is_initialized_only_when_saving(
+    tmp_path, monkeypatch, empty_sqlite
+):
+    path = tmp_path / "history.sqlite"
+    path.touch()
+    if empty_sqlite:
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("VACUUM")
+    original = path.read_bytes()
+
+    def repo(self, target):
+        assert path.read_bytes() == original
+        return {
+            "id": 123,
+            "full_name": REPO.slug,
+            "private": False,
+            "visibility": "public",
+        }
+
+    monkeypatch.setattr(cli.GitHubClient, "repository_metadata", repo)
+    monkeypatch.setattr(cli.GitHubClient, "collect", lambda self, target: sample())
+    res = ingest_with_history(path)
+    assert res.exit_code == 0
+    assert len(SQLiteStore(path).query()) == 2
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_legacy_history_preflight_defers_migration(tmp_path, monkeypatch, version):
+    path = tmp_path / "history.sqlite"
+    store = SQLiteStore(path)
+    migrations = storage._MIGRATIONS
+    monkeypatch.setattr(storage, "_MIGRATIONS", migrations[:version])
+    store.save(REPO, records())
+    monkeypatch.setattr(storage, "_MIGRATIONS", migrations)
+    original = path.read_bytes()
+
+    def repo(self, target):
+        assert path.read_bytes() == original
+        assert store.status() == version
+        return {
+            "id": 123,
+            "full_name": REPO.slug,
+            "private": False,
+            "visibility": "public",
+        }
+
+    monkeypatch.setattr(cli.GitHubClient, "repository_metadata", repo)
+    monkeypatch.setattr(cli.GitHubClient, "collect", lambda self, target: sample())
+    res = ingest_with_history(path)
+    assert res.exit_code == 0
+    assert store.status() == len(migrations)
+    assert len(store.query()) == 2
+    assert not select(path, "PRAGMA foreign_key_check")
+
+
+def test_empty_history_query_still_requires_initialization(tmp_path):
+    path = tmp_path / "history.sqlite"
+    path.touch()
+    with pytest.raises(HistoryError, match="not a FailMatrix"):
+        SQLiteStore(path).query()
+    assert path.read_bytes() == b""
+
+
+@pytest.mark.parametrize(
+    ("problem", "reason"),
+    [
+        ("corrupt", "unavailable or invalid"),
+        ("foreign", "not a FailMatrix"),
+        ("newer", "newer"),
+        ("dangling_link", "unavailable or invalid"),
+        ("missing_table", "missing"),
+        ("missing_v2_table", "missing"),
+        ("missing_v3_table", "missing"),
+    ],
+)
+def test_invalid_history_stops_ingest_before_github(
+    tmp_path, monkeypatch, problem, reason
+):
+    path = tmp_path / "history.sqlite"
+    if problem == "corrupt":
+        path.write_bytes(b"not sqlite")
+    elif problem == "foreign":
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE unrelated(x)")
+    elif problem == "dangling_link":
+        try:
+            path.symlink_to(tmp_path / "missing.sqlite")
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                pytest.skip("Creating symlinks requires Windows privileges")
+            raise
+    else:
+        SQLiteStore(path).initialize()
+        with closing(sqlite3.connect(path)) as db, db:
+            if problem == "newer":
+                db.execute("PRAGMA user_version=99")
+            else:
+                table = {
+                    "missing_table": "repositories",
+                    "missing_v2_table": "test_reports",
+                    "missing_v3_table": "pr_revisions",
+                }[problem]
+                db.execute(f"ALTER TABLE {table} RENAME TO old_{table}")
+    original = None if path.is_symlink() else path.read_bytes()
+
+    def unexpected(*args):
+        pytest.fail("Invalid history should stop ingest before contacting GitHub")
+
+    monkeypatch.setattr(cli.GitHubClient, "repository_metadata", unexpected)
+    monkeypatch.setattr(cli.GitHubClient, "collect", unexpected)
+    res = ingest_with_history(path)
+    assert res.exit_code == 1
+    assert res.stdout == ""
+    assert "History:" in res.stderr and reason in res.stderr
+    if problem == "dangling_link":
+        assert path.is_symlink() and not path.exists()
+    else:
+        assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("problem", ["unknown", "private", "busy"])
 def test_save_failure_preserves_cli_json_stdout(tmp_path, monkeypatch, problem):
     path = tmp_path / "history.sqlite"
-    if problem == "storage":
-        path.write_bytes(b"foreign file")
+    if problem == "busy":
+
+        def busy(self, repository, records):
+            raise HistoryError("History database is busy. Retry shortly.")
+
+        monkeypatch.setattr(SQLiteStore, "save", busy)
 
     def repo(self, target):
         if problem == "unknown":
@@ -461,24 +601,14 @@ def test_save_failure_preserves_cli_json_stdout(tmp_path, monkeypatch, problem):
 
     monkeypatch.setattr(cli.GitHubClient, "collect", lambda self, target: sample())
     monkeypatch.setattr(cli.GitHubClient, "repository_metadata", repo)
-    res = CliRunner().invoke(
-        cli.app,
-        [
-            "ingest",
-            "--anonymous",
-            "--json",
-            "--save-history",
-            "--history-db",
-            str(path),
-            URL,
-        ],
-    )
+    res = ingest_with_history(path)
     assert res.exit_code == 1
     assert json.loads(res.stdout)["summary"]["failed_check_count"] == 1
     assert "History:" in res.stderr
     assert "unexpected token value" not in res.stderr
-    if problem != "storage":
-        assert not path.exists()
+    if problem == "busy":
+        assert "busy" in res.stderr
+    assert not path.exists()
 
 
 _SIBLING_REDACTED_LOG = (
