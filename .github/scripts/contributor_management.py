@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 BOT = "github-actions[bot]"
-CONTEXT = "contributor-eligibility"
 ELIGIBLE_LABELS = {"good first issue", "help wanted"}
 BLOCKED_LABELS = {"duplicate", "invalid", "wontfix", "question", "blocked"}
 _LOGIN = re.compile(r"[A-Za-z0-9-]{1,39}")
@@ -44,7 +43,6 @@ _ISSUE_REF = re.compile(
     r"([1-9][0-9]{0,9})\.?\s*$",
     re.IGNORECASE,
 )
-_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 class GitHub:
@@ -456,20 +454,6 @@ def warn_ineligible(api: GitHub, pull: dict[str, Any], decision: Decision) -> No
         print(f"PR #{number}: Could not publish the eligibility warning.")
 
 
-def eligibility_statuses(
-    pulls: list[dict[str, Any]], outcomes: dict[int, Decision]
-) -> dict[str, tuple[bool, str]]:
-    # A status is scoped to a commit. An eligible sibling must not hide a failing PR.
-    statuses: dict[str, tuple[bool, str]] = {}
-    for pull in sorted(pulls, key=lambda item: item["number"]):
-        number = pull["number"]
-        decision = outcomes[number]
-        for sha in (pull["head"]["sha"], pull.get("merge_commit_sha")):
-            if sha and _SHA.fullmatch(sha) and statuses.get(sha, (True, ""))[0]:
-                statuses[sha] = decision.passed, f"PR #{number}: {decision.reason}"
-    return statuses
-
-
 def moment(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
@@ -566,40 +550,6 @@ def inactivity(
     return True
 
 
-def publish(api: GitHub, statuses: dict[str, tuple[bool, str]], now: datetime) -> None:
-    errors = 0
-    for sha, (passed, description) in sorted(
-        statuses.items(), key=lambda item: item[1]
-    ):
-        state = "success" if passed else "failure"
-        description = description[:140]
-        try:
-            prior = api.request(f"commits/{sha}/status")["statuses"]
-            latest = next((item for item in prior if item["context"] == CONTEXT), None)
-            if (
-                latest
-                and (latest.get("creator") or {}).get("login") == BOT
-                and latest["state"] == state
-                and latest["description"] == description
-                and now - moment(latest["created_at"]) < timedelta(days=1)
-            ):
-                continue
-            api.request(
-                f"statuses/{sha}",
-                "POST",
-                {
-                    "state": state,
-                    "context": CONTEXT,
-                    "description": description,
-                    "target_url": f"https://github.com/{api.repo}/blob/main/CONTRIBUTING.md",
-                },
-            )
-        except (RuntimeError, subprocess.TimeoutExpired):
-            errors += 1
-    if errors:
-        raise RuntimeError("Some eligibility statuses could not be published.")
-
-
 def run(
     api: GitHub, mode: str, event_name: str, event: dict[str, Any], now: datetime
 ) -> None:
@@ -643,7 +593,6 @@ def run(
             return
     pulls = [pr for pr in open_pulls(api) if pr["base"]["ref"] == "main"]
     outcomes = evaluate(api, pulls)
-    publish(api, eligibility_statuses(pulls, outcomes), now)
     for pr in pulls:
         warn_ineligible(api, pr, outcomes[pr["number"]])
 
