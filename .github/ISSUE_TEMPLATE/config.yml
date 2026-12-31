@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and feedback
+    url: https://github.com/Mohit-25-tech/FailMatrix/discussions
+    about: Ask for help or share feedback in GitHub Discussions.
+  - name: Security reports
+    url: https://github.com/Mohit-25-tech/FailMatrix/blob/main/SECURITY.md
+    about: Follow the private reporting instructions in SECURITY.md.

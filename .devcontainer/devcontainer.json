@@ -1,0 +1,7 @@
+{
+  "name": "FailMatrix (Python 3.11)",
+  "build": { "dockerfile": "Dockerfile" },
+  "remoteUser": "vscode",
+  "postCreateCommand": "uv sync --locked --python 3.11",
+  "waitFor": "postCreateCommand"
+}
