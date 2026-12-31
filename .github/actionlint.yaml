@@ -1,0 +1,6 @@
+paths:
+  .github/workflows/contributor-management.yml:
+    ignore:
+      # GitHub supports queue: max. The pinned actionlint predates it.
+      # test_management_workflow_only_checks_out_trusted_main verifies the value.
+      - '^unexpected key "queue" for "concurrency" section\.'

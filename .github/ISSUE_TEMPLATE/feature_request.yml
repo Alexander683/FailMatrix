@@ -1,0 +1,17 @@
+name: Feature request
+description: Describe a workflow FailMatrix could support better.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and who it affects
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior and example
+      description: Include an example command, input, or report when relevant.
+    validations:
+      required: true

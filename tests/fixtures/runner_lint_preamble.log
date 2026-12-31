@@ -1,0 +1,10 @@
+2026-12-31T06:59:50Z ##[group]Run Prepare workspace
+2026-12-31T06:59:50Z # (retries HTTP 429, honoring Retry-After)
+2026-12-31T06:59:50Z shell: /usr/bin/bash -e {0}
+2026-12-31T06:59:50Z ##[endgroup]
+2026-12-31T07:02:16Z ##[group]Run linter
+2026-12-31T07:02:16Z ##[endgroup]
+2026-12-31T07:02:16Z $ uvx lintrunner --take ERROR_CHECK
+2026-12-31T07:02:22Z Lint failed!
+2026-12-31T07:02:22Z ##[error]Undefined name 'missing_helper'.
+2026-12-31T07:02:22Z ##[error]Process completed with exit code 1.

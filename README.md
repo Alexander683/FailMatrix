@@ -92,6 +92,9 @@ Pass `--anonymous` to ignore local credentials for public metadata requests. Fin
 
 ## Quick Start
 
+Try the [offline demo](#terminal-demonstration) after cloning and syncing,
+or analyze a public PR with the installed CLI.
+
 ```sh
 # Connectivity check (terminal report)
 failmatrix ingest https://github.com/Mohit-25-tech/FailMatrix/pull/23
@@ -110,10 +113,12 @@ failmatrix ingest https://github.com/OWNER/REPO/actions/runs/RUN_ID/attempts/1
 
 ## Terminal Demonstration
 
-The output below is produced directly by the offline synthetic PR fixture ([`benchmarks/report_fixture.py`](benchmarks/report_fixture.py)) with no GitHub token required:
+From a synced checkout, run the [sample-log demo](benchmarks/demo_report.py).
+It invokes the same CLI report pipeline with mocked GitHub responses and
+synthetic CI logs. No API keys required.
 
 ```sh
-uv run --locked pytest tests/test_end_to_end.py
+uv run --locked --offline python benchmarks/demo_report.py
 ```
 
 ```text
@@ -315,7 +320,7 @@ The action runs on Ubuntu, installs pinned `failmatrix==0.1.2` from PyPI in an i
 | `failmatrix history import-test-results <manifest>` | Import trusted explicit test outcomes for a saved job | `--trust-source`, `--allow-private-history`, `--db PATH` (before subcommand) | `main` · [`FLAKY.md`](docs/FLAKY.md) |
 | `failmatrix history prune` | Preview or delete dated records before a UTC date | `--before YYYY-MM-DD`, `--dry-run`, `--confirm`, `--db PATH` (before subcommand) | `main` · [`HISTORY_STORAGE.md`](docs/HISTORY_STORAGE.md) |
 | `failmatrix history forget [repo]` | Delete all history for one repository | `--repo-id ID`, `--confirm`, `--db PATH` (before subcommand) | `main` · [`HISTORY_STORAGE.md`](docs/HISTORY_STORAGE.md) |
-| `failmatrix flaky` | Detect flaky/recurring tests from trusted manifests offline | `--db PATH`, `--repo OWNER/REPO`, `--workflow PATH`, `--test ID`, `--since YYYY-MM-DD`, `--until YYYY-MM-DD`, `--format {terminal,json}` | `main` · [`FLAKY.md`](docs/FLAKY.md) |
+| `failmatrix flaky` | Detect flaky/recurring tests from trusted manifests offline | `--db PATH`, `--repo OWNER/REPO`, `--workflow PATH`, `--test ID`, `--since YYYY-MM-DD`, `--until YYYY-MM-DD`, `--format {terminal,markdown,json}` | `main` · [`FLAKY.md`](docs/FLAKY.md) |
 | `failmatrix compare` | Compare failure signatures across PRs online or offline | `--repo OWNER/REPO`, `--pr N` (repeatable), `--discover`, `--limit 2..10`, `--offline`, `--db PATH`, `--save-history`, `--allow-private-history`, `--anonymous`, `--since`, `--until`, `--format {terminal,markdown,json}` | `main` · [`COMPARISON.md`](docs/COMPARISON.md) |
 
 Run `failmatrix <command> --help` for full option descriptions.
@@ -356,6 +361,12 @@ Observed on public GitHub Actions runs during release audits (live availability 
 | [XGBoost pre-commit](https://github.com/dmlc/xgboost/actions/runs/52066758910) | 1 failed job log downloaded with insufficient evidence for classification or grouping |
 | [Apache Arrow Python](https://github.com/apache/arrow/actions/runs/52344053763) | 1 failed job log classified as a test failure; remained ungrouped |
 | [Click workflow](https://github.com/pallets/click/actions/runs/48371594464) | 2 failed jobs formed 1 supported group in Markdown report, flagged incomplete |
+
+In a December 31, 2026 replay of captured public logs, FailMatrix selected
+the undefined-name lint annotation in [PyTorch](https://github.com/pytorch/pytorch/actions/runs/52919587785),
+classified the mypy overload error in [pandas](https://github.com/pandas-dev/pandas/actions/runs/52925455520),
+and recognized the squash requirement in [JAX](https://github.com/jax-ml/jax/actions/runs/52869190529).
+The workflow reports remained incomplete.
 
 ## Roadmap
 

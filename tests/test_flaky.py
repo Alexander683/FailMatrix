@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import json
+import re
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -288,3 +289,135 @@ def test_legacy_database_and_offline_cli(tmp_path, monkeypatch):
     )
     text = runner.invoke(app, ["flaky", "--db", str(path)])
     assert "1 failed / 1 explicit outcomes" in text.stdout
+
+
+@pytest.fixture
+def flaky_store(tmp_path):
+    store = SQLiteStore(tmp_path / "history.db")
+    record = attempt(1, "failure")
+    store.save(REPO, [record])
+    store.import_test_results(manifest(tmp_path, payload(record, "failed")))
+    return store
+
+
+def test_flaky_markdown_preserves_literal_test_identity_and_links_job(flaky_store):
+    result = CliRunner().invoke(
+        app, ["flaky", "--db", str(flaky_store.path), "--format", "markdown"]
+    )
+    assert result.exit_code == 0, result.output
+    assert f"`{TEST}`" in result.stdout
+    assert (
+        "[Job 201](https://github.com/org/repo/actions/runs/100/job/201)"
+        in result.stdout
+    )
+
+
+def run_flaky_for_test(tmp_path, test_id, output_format):
+    store = SQLiteStore(tmp_path / "history.db")
+    record = attempt(1, "failure")
+    store.save(REPO, [record])
+    data = payload(record, "failed", test=test_id)
+    store.import_test_results(manifest(tmp_path, data))
+    args = ["flaky", "--db", str(store.path), "--format", output_format]
+    result = CliRunner().invoke(app, [*args, "--test", test_id])
+    assert result.exit_code == 0, result.output
+    return result.stdout
+
+
+@pytest.mark.parametrize(
+    ("parameter", "min_delimiter"),
+    [("visit www.example.org", 1), ("use `one` or ``two`` at www.example.org", 3)],
+)
+def test_flaky_markdown_keeps_domains_literal(tmp_path, parameter, min_delimiter):
+    test_id = f"suite.py::test[{parameter}]"
+    stdout = run_flaky_for_test(tmp_path, test_id, "markdown")
+    # A matching pair of longer backtick runs keeps the whole ID in one code span.
+    delimiter = rf"(?<!`)(`{{{min_delimiter},}})"
+    assert re.search(delimiter + r" ?" + re.escape(test_id) + r" ?\1(?!`)", stdout)
+
+
+@pytest.mark.parametrize("output_format", ["terminal", "markdown"])
+def test_flaky_preserves_repeated_spaces_in_test_parameter(tmp_path, output_format):
+    test_id = "suite.py::test[express  delivery]"
+    stdout = run_flaky_for_test(tmp_path, test_id, output_format)
+    assert "express  delivery" in stdout
+
+
+@pytest.mark.parametrize("output_format", ["terminal", "markdown"])
+def test_flaky_omits_unsafe_urls_and_normalizes_labels(
+    flaky_store, monkeypatch, output_format
+):
+    (item,) = evaluate(flaky_store)
+    item["test_id"] = "suite\r\n\t  case"
+    unsafe_urls = ["https://example.org/job/201", "https://github.com/org/../job/202"]
+    sample = item["evidence"][0]
+    item["evidence"] = [
+        dict(sample, job_url=unsafe_urls[0]),
+        dict(sample, job_id=202, attempt=2, outcome="passed", job_url=unsafe_urls[1]),
+    ]
+    monkeypatch.setattr("failmatrix.flaky_cli.detect", lambda rows: [item])
+
+    result = CliRunner().invoke(
+        app, ["flaky", "--db", str(flaky_store.path), "--format", output_format]
+    )
+    assert result.exit_code == 0, result.output
+    for url in unsafe_urls:
+        assert url not in result.stdout
+    assert "suite case" in result.stdout
+    lines = result.stdout.splitlines()
+    prefix = "- " if output_format == "markdown" else "  "
+    assert f"{prefix}failed: Job 201 (attempt 1)" in lines
+    assert f"{prefix}passed: Job 202 (attempt 2)" in lines
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (["--format", "xml"], "Use terminal, markdown, or json."),
+        (
+            ["--since", "2026-01-03", "--until", "2026-01-02"],
+            "--until must follow --since",
+        ),
+        (
+            ["--since", "2026-01-02", "--until", "2026-01-02"],
+            "--until must follow --since",
+        ),
+    ],
+)
+def test_flaky_rejects_invalid_options(tmp_path, options, message):
+    result = CliRunner().invoke(
+        app, ["flaky", "--db", str(tmp_path / "history.db"), *options]
+    )
+    assert result.exit_code == 2
+    plain_stderr = re.sub(r"\x1b\[[0-9;]*m", "", result.stderr)
+    assert message in plain_stderr
+
+
+@pytest.mark.parametrize("schema_one", [False, True], ids=["uninitialized", "schema-1"])
+def test_flaky_requires_initialized_test_result_schema(
+    tmp_path, monkeypatch, schema_one
+):
+    path = tmp_path / "history.db"
+    if schema_one:
+        with monkeypatch.context() as patch:
+            patch.setattr(storage, "_MIGRATIONS", storage._MIGRATIONS[:1])
+            SQLiteStore(path).initialize()
+    result = CliRunner().invoke(app, ["flaky", "--db", str(path)])
+    assert result.exit_code == 1
+    assert "history init" in result.stderr
+
+
+@pytest.mark.parametrize("output_format", ["terminal", "markdown", "json"])
+def test_flaky_empty_results(tmp_path, output_format):
+    path = tmp_path / "history.db"
+    SQLiteStore(path).initialize()
+    result = CliRunner().invoke(
+        app, ["flaky", "--db", str(path), "--format", output_format]
+    )
+    assert result.exit_code == 0, result.output
+    if output_format == "json":
+        report = json.loads(result.stdout)
+        assert report["schema_version"] == 1
+        assert report["results"] == []
+    else:
+        assert "No imported test outcomes match these filters." in result.stdout

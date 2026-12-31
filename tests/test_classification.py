@@ -22,6 +22,54 @@ from failmatrix.classification import classify_log
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
+def test_runner_preamble_does_not_outrank_annotated_lint_failure():
+    log = (FIXTURES / "runner_lint_preamble.log").read_text(encoding="utf-8")
+    result = classify_log(log, "downloaded", "Run linter")
+    assert result.category == "lint"
+    assert result.message == "Undefined name 'missing_helper'."
+    assert result.failed_step == "Run linter"
+
+
+def test_runner_comment_is_ignored_but_runtime_rate_limit_is_kept():
+    preamble = "##[group]Run download\n# Retries HTTP 429\n##[endgroup]\n"
+    assert classify_log(preamble, "downloaded").message is None
+    result = classify_log(
+        preamble + "HTTP 429: Too Many Requests\n", "downloaded", "Run download"
+    )
+    assert result.category == "network"
+    assert result.message == "HTTP 429: Too Many Requests"
+
+
+def test_mypy_overload_and_assignment_are_distinct_diagnostics():
+    log = (FIXTURES / "mypy_call_overload.log").read_text(encoding="utf-8")
+    result = classify_log(log, "downloaded", "Typing Checks", include_additional=True)
+    assert result.category == "typecheck"
+    assert result.message and result.message.endswith("[call-overload]")
+    (other,) = result.additional_diagnoses
+    assert other.category == "typecheck"
+    assert other.message.endswith("[assignment]")
+    assert other.fingerprint != result.fingerprint
+
+
+def test_unsquashed_pull_request_is_a_repository_policy_failure():
+    result = classify_log(
+        "##[group]Run Check commit count\n"
+        'echo "::error::PR is not squashed ($COUNT commit(s), max allowed: 1)"\n'
+        "##[endgroup]\n"
+        "##[error]PR is not squashed (2 commit(s), max allowed: 1)\n",
+        "downloaded",
+    )
+    assert result.category == "repository_policy"
+    assert result.message == "PR is not squashed (2 commit(s), max allowed: 1)"
+
+
+def test_terminal_runner_rate_limit_ignores_retry_warning():
+    message = "Response status code does not indicate success: 429 (Too Many Requests)."
+    result = classify_log(f"##[warning]{message}\n##[error]{message}\n", "downloaded")
+    assert result.category == "network"
+    assert result.message == message
+
+
 def test_multiple_failures_keep_distinct_tests_exceptions_and_frames():
     log = (FIXTURES / "multiple_pytest_failures.log").read_text(encoding="utf-8")
     legacy = classify_log(log, "downloaded")

@@ -1,0 +1,75 @@
+name: Welcome first-time PR contributors
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened]
+
+permissions: {}
+
+concurrency:
+  group: welcome-pr-${{ github.event.pull_request.user.login }}
+  cancel-in-progress: false
+
+jobs:
+  welcome:
+    if: github.event.pull_request.user.type == 'User'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Welcome the contributor once
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          pr = event["pull_request"]
+          number = pr["number"]
+          author = pr["user"].get("login", "")
+          if (
+              pr["user"].get("type") != "User"
+              or not re.fullmatch(r"[A-Za-z0-9-]{1,39}", author)
+              or type(number) is not int or number < 1
+              or pr.get("author_association") not in
+                 {"NONE", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR"}
+          ):
+              raise SystemExit(0)
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          prior = subprocess.check_output(
+              ["gh", "api", "--paginate",
+               f"repos/{repo}/issues?state=all&creator={author}&per_page=100",
+               "--jq", f"any(.[]; .pull_request != null and .number < {number})"],
+              text=True, timeout=60,
+          )
+          if "true" in prior.splitlines():
+              raise SystemExit(0)
+
+          marker = "<!-- failmatrix:first-pr-welcome -->"
+          endpoint = f"repos/{repo}/issues/{number}/comments"
+          seen = subprocess.check_output(
+              ["gh", "api", "--paginate", f"{endpoint}?per_page=100", "--jq",
+               f'any(.[]; .user.login == "github-actions[bot]" and '
+               f'(.body | contains({json.dumps(marker)})))'],
+              text=True, timeout=60,
+          )
+          if "true" not in seen.splitlines():
+              body = (
+                  f"Welcome @{author}, and thanks for your first FailMatrix PR!\n\n"
+                  f"See the [contributor guide](https://github.com/{repo}/blob/main/CONTRIBUTING.md) "
+                  "for local checks. A maintainer approves CI for external forks "
+                  "after reviewing the changes.\n\n"
+                  f"{marker}"
+              )
+              subprocess.run(
+                  ["gh", "api", "--method", "POST", endpoint, "--raw-field", f"body={body}"],
+                  stdout=subprocess.DEVNULL, check=True, timeout=30,
+              )

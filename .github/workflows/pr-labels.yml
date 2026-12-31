@@ -1,0 +1,71 @@
+name: Label PRs by changed paths
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize]
+
+permissions: {}
+
+concurrency:
+  group: pr-labels-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Add matching repository labels
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          number = event["pull_request"]["number"]
+          if type(number) is not int or number < 1:
+              raise SystemExit("Invalid pull request number")
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          def pages(endpoint):
+              result = subprocess.check_output(
+                  ["gh", "api", "--paginate", "--slurp", endpoint],
+                  text=True, timeout=60,
+              )
+              return [item for page in json.loads(result) for item in page]
+
+          files = pages(f"repos/{repo}/pulls/{number}/files?per_page=100")
+          paths = [path for item in files
+                   for path in (item["filename"], item.get("previous_filename", ""))]
+          desired = set()
+          for path in paths:
+              if path.endswith(".md") or path.startswith(("docs/", ".github/ISSUE_TEMPLATE/")):
+                  desired.add("documentation")
+              if path.startswith(("tests/", "benchmarks/")):
+                  desired.add("area: tests")
+              if path.startswith(".github/workflows/"):
+                  desired.add("area: ci")
+              if path.startswith("src/failmatrix/history/"):
+                  desired.add("area: history")
+          if desired:
+              available = {
+                  label["name"] for label in pages(f"repos/{repo}/labels?per_page=100")
+                  if not label.get("archived_at")
+              }
+              current = {label["name"] for label in event["pull_request"]["labels"]}
+              labels = sorted(desired & available - current)
+              if labels:
+                  subprocess.run(
+                      ["gh", "api", "--method", "POST", f"repos/{repo}/issues/{number}/labels",
+                       "--input", "-"],
+                      input=json.dumps({"labels": labels}), text=True,
+                      stdout=subprocess.DEVNULL, check=True, timeout=30,
+                  )

@@ -68,6 +68,7 @@ _RULES = tuple(
         (
             "repository_policy",
             r"\b(?:PR|pull request) title (?:must|does not|is invalid)"
+            r"|^(?:PR|pull request) is not squashed\b"
             r"|\b(?:repository|branch protection) policy (?:violation|rejected)"
             r"|\bGH013: repository rule violations\b"
             r"|\b(?:CLA|contributor license agreement) (?:is required|not signed)"
@@ -86,6 +87,8 @@ _RULES = tuple(
             "network",
             r"^(?!.*\b(?:AssertionError|assert(?:ion)?|retrying|retry in|will retry)\b)"
             r".*(?:\bHTTP (?:Error )?429\b|\breturned error: 429\b"
+            r"|Response status code does not indicate success: 429 "
+            r"\(Too Many Requests\)"
             r"|\b429:? (?:Client Error: )?Too Many Requests\b|\btoomanyrequests:"
             r"|\brate limit (?:already |of \d+ still )?exceeded\b"
             r"|\bexceeded a secondary rate limit\b)",
@@ -124,7 +127,8 @@ _RULES = tuple(
         (
             "typecheck",
             r"\b(?:error\s+)?TS\d{4}\b|\[(?:arg-type|assignment|return-value|"
-            r"call-arg|union-attr|attr-defined|override|operator|name-defined|valid-type|"
+            r"call-arg|call-overload|union-attr|attr-defined|override|operator|"
+            r"name-defined|valid-type|"
             r"import-not-found)\]|incompatible type|type .+ is not assignable",
         ),
         (
@@ -185,11 +189,12 @@ _CLASSIFY_LITERALS = tuple(
         "|no matching distribution|version that satisfies|resolutionimpossible"
         "|unsatisfiable|cannot find module|err_module_not_found|eresolve"
         "|incompatible type|not assignable|arg-type|assignment|return-value|call-arg"
+        "|call-overload"
         "|union-attr|attr-defined|override|operator|name-defined|valid-type"
         "|import-not-found|found |reformat|invalid |unknown |configuration"
         "|unrecognized arguments|yaml|missing required|compilation|undefined reference"
         "|linker command|could not compile|title |policy |gh013:|cla "
-        "|contributor license|ruleset|regression|threshold"
+        "|contributor license|ruleset|not squashed|regression|threshold"
     ).split("|")
 )
 _SUPPORTED = {"downloaded", "truncated", "timed_out", "interrupted"}
@@ -401,6 +406,9 @@ def classify_log(
             continue
         first = line[0]
         if first in "#:":
+            if preamble_depth and line.startswith("# "):
+                # Shell comments printed in a runner preamble are not diagnostics.
+                continue
             if line == "::endgroup::" or line.startswith("::group::"):
                 continue
             if line == "##[endgroup]":
@@ -542,6 +550,15 @@ def classify_log(
             message = f"AssertionError: {source_assertion}"
         exception = _EXCEPTION.match(message)
         category = next((name for name, rule in _RULES if rule.search(message)), None)
+        lint_annotation = (
+            category is None
+            and marked_error
+            and message.lower().startswith(
+                ("undefined name '", 'undefined name "', "undefined name `")
+            )
+        )
+        if lint_annotation:
+            category = "lint"
         if category is None and (test_id or summary):
             if exception or summary or test:
                 category = "test"
@@ -553,6 +570,8 @@ def classify_log(
             continue
 
         strength = 1 if category == "unknown" else 3
+        if lint_annotation:
+            strength = 4
         if message == _CONTAINER_WRAPPER:
             # Keep the runner's generic error only when the step has no better detail.
             strength = 0
@@ -572,7 +591,7 @@ def classify_log(
             strength = 2
         if test and not exception:
             strength = 2
-        if _NPM_CODE.match(message):
+        if _NPM_CODE.match(message) or message.casefold() == "lint failed!":
             strength = 2
         candidate = _Finding(
             category,

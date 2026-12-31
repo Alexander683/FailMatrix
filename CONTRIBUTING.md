@@ -2,9 +2,14 @@
 
 Use Python 3.11 or later and uv. Make changes on a feature branch. Keep pull requests focused on the current phase in the [roadmap](docs/ROADMAP.md) and include tests for changed behavior.
 
-From a checkout, install the locked development dependencies, then run the installed CLI entry point and checks:
+Clone the repository and install the locked development dependencies. In
+VS Code with Dev Containers, **Reopen in Container** uses Python 3.11 and
+runs `uv sync --locked --python 3.11` during setup. Local development uses
+the same uv commands.
 
 ```sh
+git clone https://github.com/Mohit-25-tech/FailMatrix.git
+cd FailMatrix
 uv sync --locked
 uv run --locked failmatrix --version
 uv run --locked failmatrix --help
@@ -14,7 +19,25 @@ uv run --locked pytest
 uv build
 ```
 
-For a focused diagnostic example, run `uv run --locked pytest tests/test_end_to_end.py`. The fixture uses mocked HTTP responses, so it needs no GitHub token. Keep API access in the GitHub adapter, diagnostic rules independent of rendering, and reports honest about missing evidence. Include the commands and results in your pull request.
+### Offline demo and tests
+
+After setup, use `uv run --locked --offline python benchmarks/demo_report.py`
+to print a CI report using synthetic job logs. The demo and test suite run
+offline with no accounts or API keys required. Use
+`uv run --locked --offline pytest tests/test_end_to_end.py` to exercise
+the mocked GitHub pipeline.
+
+### Environment variables
+
+| Variable | Use |
+| --- | --- |
+| `GH_TOKEN` / `GITHUB_TOKEN` | Optional live GitHub credentials, tried in that order before the GitHub CLI session. Use repository-scoped read permissions. |
+| `LOCALAPPDATA` | Overrides the default history data directory root on Windows. |
+| `XDG_DATA_HOME` | Overrides the default history data directory root on Linux. |
+
+FailMatrix reads the process environment. Set credentials through your shell
+or use `gh auth login`. Keep API access in the GitHub adapter, diagnostic rules
+independent of rendering, and reports honest about missing evidence.
 
 ## Good first contributions
 
@@ -25,9 +48,50 @@ These are small areas to investigate, subject to a focused issue and tests:
 - Improve wording for one confusing diagnostic next step using an existing report fixture, without changing its verdict.
 - Clarify a documentation example or command after reproducing it locally.
 
-Start with a [bug report](.github/ISSUE_TEMPLATE/bug_report.md) or [feature request](.github/ISSUE_TEMPLATE/feature_request.md) describing the exact case. Read the [code of conduct](CODE_OF_CONDUCT.md) before participating.
+Check for an existing issue or PR before starting. Leave a comment describing
+the part you want to take on when work might overlap. Use the [issue chooser](https://github.com/Mohit-25-tech/FailMatrix/issues/new/choose)
+to report a bug, request a feature, or propose a contributor task. Read the
+[code of conduct](CODE_OF_CONDUCT.md) and see [governance](GOVERNANCE.md)
+for ways to take on more responsibility.
 
 Use synthetic or sanitized fixtures. Remove credentials and private CI data from issues and pull requests. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+
+## AI contribution policy
+
+AI tools are optional. Review and understand every submitted change, verify
+claims and test results yourself, and disclose substantial generated code or
+analysis in the PR. Keep secrets, private logs, and contributor data out of
+external tools. Include the commands you ran and their actual results.
+
+## Claim an issue and open a PR
+
+- Comment `/assign` on an open, unassigned issue labeled `good first issue`
+  or `help wanted`. The bot confirms the claim or explains why it could not
+  claim the issue. Use `/unassign` to release only your own assignment.
+- Open one PR per issue. Put `Fixes #NUMBER` on its own line in the PR body and
+  keep the issue open until the PR lands. The eligibility status explains
+  missing references, missing assignments, and earlier eligible PRs.
+- The bot comments before closing an external PR with a confirmed eligibility
+  problem. For an unassigned issue, comment `/assign` on the issue and wait
+  for confirmation. If someone else holds the assignment, coordinate with
+  them or a maintainer. For a duplicate, continue in the PR linked by the bot.
+  Fix the underlying problem before reopening. Ambiguous references and
+  GitHub verification failures leave the PR open for maintainer review.
+- If the change needs an exception, ask the repository owner or a maintainer
+  with admin or maintain access. They can comment
+  `/eligibility-exception REASON` on the PR and revoke it with
+  `/eligibility-normal`. Exceptions cover eligibility only.
+- The bot may remind self-assigned contributors after seven inactive days.
+  After fourteen inactive days and at least one day of notice, it may release
+  the claim if there is no linked open PR. An issue update in a comment or
+  ongoing linked PR work keeps the claim active. Maintainer assignments are
+  managed manually.
+- First-time PR authors receive a welcome. Merged PRs use the existing
+  thank-you workflow. External fork CI still needs maintainer approval for
+  each updated commit.
+
+See [CI approval and eligibility setup](docs/CI_APPROVAL.md) for activation
+and required checks.
 
 ## CI and required merge checks
 
