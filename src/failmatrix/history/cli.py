@@ -136,7 +136,9 @@ def status(ctx: typer.Context) -> None:
 @app.command("import-test-results")
 def import_test_results(
     ctx: typer.Context,
-    manifest: Annotated[Path, typer.Argument(help="Local JSON test-result manifest.")],
+    manifest: Annotated[
+        Path, typer.Argument(help="Local JSON manifest or JUnit metadata.")
+    ],
     trust_source: Annotated[
         bool,
         typer.Option(
@@ -146,6 +148,9 @@ def import_test_results(
     allow_private_history: Annotated[
         bool, typer.Option("--allow-private-history", help="Allow non-public results.")
     ] = False,
+    junit: Annotated[
+        Path | None, typer.Option(help="Local JUnit XML with explicit test identities.")
+    ] = None,
 ) -> None:
     """Import explicit outcomes for a saved GitHub job."""
     if not trust_source:
@@ -153,7 +158,7 @@ def import_test_results(
             "Use --trust-source after verifying the report producer."
         )
     try:
-        data = read_manifest(manifest)
+        data = read_manifest(manifest, junit=junit)
         ctx.obj.import_test_results(data, allow_private=allow_private_history)
     except HistoryError as error:
         report_error(error)

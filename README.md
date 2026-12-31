@@ -216,6 +216,8 @@ failmatrix compare --repo OWNER/REPO --discover --limit 5 --save-history
 failmatrix compare --repo OWNER/REPO --pr 123 --pr 456 --offline
 ```
 
+See the [local JUnit import guide](docs/JUNIT.md) for a pytest example.
+
 ## Architecture
 
 ### System Architecture
