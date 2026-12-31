@@ -288,3 +288,96 @@ def test_legacy_database_and_offline_cli(tmp_path, monkeypatch):
     )
     text = runner.invoke(app, ["flaky", "--db", str(path)])
     assert "1 failed / 1 explicit outcomes" in text.stdout
+
+
+@pytest.fixture
+def flaky_store(tmp_path):
+    store = SQLiteStore(tmp_path / "history.db")
+    record = attempt(1, "failure")
+    store.save(REPO, [record])
+    store.import_test_results(manifest(tmp_path, payload(record, "failed")))
+    return store
+
+
+def test_flaky_markdown_escapes_test_identity_and_links_job(flaky_store):
+    result = CliRunner().invoke(
+        app, ["flaky", "--db", str(flaky_store.path), "--format", "markdown"]
+    )
+    assert result.exit_code == 0, result.output
+    assert r"test\_add\[express delivery\]" in result.stdout
+    assert (
+        "[Job 201](https://github.com/org/repo/actions/runs/100/job/201)"
+        in result.stdout
+    )
+
+
+@pytest.mark.parametrize("output_format", ["terminal", "markdown"])
+def test_flaky_omits_unsafe_urls_and_normalizes_labels(
+    flaky_store, monkeypatch, output_format
+):
+    (item,) = evaluate(flaky_store)
+    item["test_id"] = "suite\n  case"
+    unsafe_urls = ["https://example.org/job/201", "https://github.com/org/../job/201"]
+    sample = item["evidence"][0]
+    item["evidence"] = [dict(sample, job_url=url) for url in unsafe_urls]
+    monkeypatch.setattr("failmatrix.flaky_cli.detect", lambda rows: [item])
+
+    result = CliRunner().invoke(
+        app, ["flaky", "--db", str(flaky_store.path), "--format", output_format]
+    )
+    assert result.exit_code == 0, result.output
+    for url in unsafe_urls:
+        assert url not in result.stdout
+    assert "suite case" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (["--format", "xml"], "--format"),
+        (
+            ["--since", "2026-01-03", "--until", "2026-01-02"],
+            "--until must follow --since",
+        ),
+        (
+            ["--since", "2026-01-02", "--until", "2026-01-02"],
+            "--until must follow --since",
+        ),
+    ],
+)
+def test_flaky_rejects_invalid_options(tmp_path, options, message):
+    result = CliRunner().invoke(
+        app, ["flaky", "--db", str(tmp_path / "history.db"), *options]
+    )
+    assert result.exit_code == 2
+    assert message in result.stderr
+
+
+@pytest.mark.parametrize("schema_one", [False, True], ids=["uninitialized", "schema-1"])
+def test_flaky_requires_initialized_test_result_schema(
+    tmp_path, monkeypatch, schema_one
+):
+    path = tmp_path / "history.db"
+    if schema_one:
+        with monkeypatch.context() as patch:
+            patch.setattr(storage, "_MIGRATIONS", storage._MIGRATIONS[:1])
+            SQLiteStore(path).initialize()
+    result = CliRunner().invoke(app, ["flaky", "--db", str(path)])
+    assert result.exit_code == 1
+    assert "history init" in result.stderr
+
+
+@pytest.mark.parametrize("output_format", ["terminal", "markdown", "json"])
+def test_flaky_empty_results(tmp_path, output_format):
+    path = tmp_path / "history.db"
+    SQLiteStore(path).initialize()
+    result = CliRunner().invoke(
+        app, ["flaky", "--db", str(path), "--format", output_format]
+    )
+    assert result.exit_code == 0, result.output
+    if output_format == "json":
+        report = json.loads(result.stdout)
+        assert report["schema_version"] == 1
+        assert report["results"] == []
+    else:
+        assert "No imported test outcomes match these filters." in result.stdout
