@@ -719,3 +719,200 @@ def test_echoed_exception_before_python_traceback_keeps_its_frames():
     assert diff.stack_trace == ()
     assert len(diff.additional_diagnoses) == 1
     assert diff.additional_diagnoses[0].message == "ValueError: boom"
+
+
+@pytest.mark.parametrize(
+    ("log", "category"),
+    [
+        ("error[E0382]: borrow of moved value: `x`", "build"),
+        ("error[E0425]: cannot find value `x` in this scope", "build"),
+        ("  10:5  error  'foo' is not defined  no-undef", "lint"),
+        ("  10:5  error  Bad value  @typescript-eslint/no-unused-vars", "lint"),
+        ("  10:5  warning  'foo' is not defined  no-undef", None),
+        ("note: error[E0382] is documented here", None),
+        ("record 10:5  error  listed  no-undef", None),
+        ("  10:5  error  missing rule", None),
+    ],
+)
+def test_rust_and_eslint_diagnostics(log, category):
+    assert classify_log(log, "downloaded").category == category
+
+
+def test_cargo_panic_identifies_test_and_failure_site():
+    log = (
+        "---- tests::parse_empty stdout ----\n"
+        "thread 'tests::parse_empty' panicked at src/lib.rs:42:9:\n"
+        "assertion `left == right` failed\n"
+    )
+    result = classify_log(log, "downloaded", include_additional=True)
+    assert result.category == "test"
+    assert result.primary_test_id == "tests::parse_empty"
+    assert "src/lib.rs:42:9" in result.message
+    assert "assertion" in result.message
+    assert (
+        result.fingerprint
+        == classify_log(log.replace("42:9", "56:11"), "downloaded").fingerprint
+    )
+    assert (
+        result.fingerprint
+        != classify_log(
+            log.replace("src/lib.rs", "src/other.rs"), "downloaded"
+        ).fingerprint
+    )
+
+
+def test_cargo_runtime_panic_is_not_a_test():
+    log = "thread 'main' panicked at src/main.rs:12:4:\n"
+    assert classify_log(log, "downloaded").category != "test"
+
+
+def test_eslint_header_anchors_error_and_warning_does_not_win():
+    log = (
+        "src/file.js\n"
+        "  10:5  warning  avoid var  no-var\n"
+        "  11:7  error  'foo' is not defined  no-undef\n"
+    )
+    result = classify_log(log, "downloaded")
+    assert result.category == "lint"
+    assert result.message.startswith("src/file.js:11:7:")
+    assert (
+        result.fingerprint
+        == classify_log(log.replace("11:7", "18:3"), "downloaded").fingerprint
+    )
+    assert (
+        result.fingerprint
+        != classify_log(
+            log.replace("src/file.js", "src/other.js"), "downloaded"
+        ).fingerprint
+    )
+
+
+def test_cargo_multiple_panics_keep_independent_sites():
+    first = (
+        "---- tests::one stdout ----\n"
+        "thread 'tests::one' panicked at src/lib.rs:1:1:\n"
+        "assertion `left == right` failed\n"
+    )
+    second = first.replace("tests::one", "tests::two").replace(
+        "src/lib.rs", "src/other.rs"
+    )
+    decorated = (
+        "\n".join(
+            "2026-12-30T00:00:00Z \x1b[31m" + line + "\x1b[0m"
+            for line in (first + second).splitlines()
+        )
+        + "\n"
+    )
+    result = classify_log(decorated, "downloaded", include_additional=True)
+    assert result.primary_test_id == "tests::one"
+    assert result.additional_diagnoses[0].test_id == "tests::two"
+    assert len(result.additional_diagnoses) == 1
+
+
+def test_eslint_warning_with_error_words_and_stale_path():
+    log = (
+        "src/file.js\n"
+        "  10:5  warning  eslint found error  no-var\n"
+        "unrelated output\n"
+        "  11:7  error  bad value  no-undef\n"
+    )
+    result = classify_log(log, "downloaded")
+    assert result.category == "lint"
+    assert not result.message.startswith("src/file.js")
+    assert classify_log(log.split("unrelated")[0], "downloaded").category is None
+
+
+@pytest.mark.parametrize("marker", ["##[error]", "::error::"])
+def test_rustc_annotation_is_a_build_diagnostic(marker):
+    log = marker + "error[E0425]: cannot find value `x` in this scope"
+    assert classify_log(log, "downloaded").category == "build"
+
+
+def test_spaces_in_cargo_and_eslint_source_sites():
+    cargo = (
+        "---- tests::parse_empty stdout ----\n"
+        "thread 'tests::parse_empty' panicked at directory name/lib.rs:42:9:\n"
+        "assertion `left == right` failed\n"
+    )
+    eslint = (
+        "./directory name/file.js\n  10:5  error  bad value  @scope/plugin/no-undef\n"
+    )
+    for log, category in [(cargo, "test"), (eslint, "lint")]:
+        a = classify_log(log, "downloaded")
+        b = classify_log(
+            log.replace("42:9", "43:1").replace("10:5", "11:3"), "downloaded"
+        )
+        assert a.category == category
+        assert a.message.removeprefix("./").startswith("directory name/")
+        assert a.fingerprint == b.fingerprint
+        assert (
+            a.fingerprint
+            != classify_log(
+                log.replace("directory name", "other directory"), "downloaded"
+            ).fingerprint
+        )
+
+
+@pytest.mark.parametrize("control", ["::group::unrelated", "##[endgroup]"])
+def test_eslint_file_does_not_leak_across_groups(control):
+    log = "src/foo.js\n" + control + "\n  10:5  error  wrong  no-undef\n"
+    result = classify_log(log, "downloaded")
+    assert result.category == "lint"
+    assert not result.message.startswith("src/foo.js")
+
+
+def test_malformed_eslint_row_does_not_backtrack():
+    log = "  10:5  error  " + "x " * 10000 + "missing rule"
+    assert classify_log(log, "downloaded").category is None
+
+
+def test_eslint_prose_is_not_a_filename():
+    row = "  10:5  error  bad value  @next/next/no-img-element"
+    result = classify_log("Checking src/foo.js\n" + row, "downloaded")
+    assert result.category == "lint"
+    assert result.message == row.strip()
+
+
+def test_eslint_explicit_spaced_paths_normalize_across_runners():
+    linux = (
+        "/home/runner/work/org/repo/path with spaces/file.js\n"
+        "  10:5  error  bad value  no-undef"
+    )
+    windows = linux.replace(
+        "/home/runner/work/org/repo/path with spaces/file.js",
+        r"D:\a\org\repo\path with spaces\file.js",
+    ).replace("10:5", "20:6")
+    assert (
+        classify_log(linux, "downloaded").fingerprint
+        == classify_log(windows, "downloaded").fingerprint
+    )
+
+
+@pytest.mark.parametrize(
+    "assertion", ["assertion `left == right` failed", "assertion failed: something"]
+)
+def test_cargo_worker_panic_does_not_discard_test_context(assertion):
+    log = (
+        "---- tests::parse_empty stdout ----\n"
+        "thread 'worker' panicked at src/lib.rs:1:2:\n"
+        "thread 'tests::parse_empty' panicked at src/lib.rs:42:9:\n"
+        f"{assertion}\n"
+    )
+    for include_additional in (False, True):
+        result = classify_log(log, "downloaded", include_additional=include_additional)
+        assert result.category == "test"
+        assert result.primary_test_id == "tests::parse_empty"
+        assert result.message == f"src/lib.rs:42:9: panic: {assertion}"
+        assert not result.additional_diagnoses
+
+
+@pytest.mark.parametrize(
+    "boundary", ["::group::unrelated", "##[endgroup]", "failures:", "test result: ok"]
+)
+def test_cargo_test_context_does_not_cross_boundary(boundary):
+    log = (
+        "---- tests::parse_empty stdout ----\n"
+        f"{boundary}\n"
+        "thread 'tests::parse_empty' panicked at src/lib.rs:42:9:\n"
+    )
+    assert classify_log(log, "downloaded").primary_test_id is None
