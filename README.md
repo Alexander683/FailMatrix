@@ -92,6 +92,9 @@ Pass `--anonymous` to ignore local credentials for public metadata requests. Fin
 
 ## Quick Start
 
+Try the [offline demo](#terminal-demonstration) after cloning and syncing,
+or analyze a public PR with the installed CLI.
+
 ```sh
 # Connectivity check (terminal report)
 failmatrix ingest https://github.com/Mohit-25-tech/FailMatrix/pull/23
@@ -110,10 +113,12 @@ failmatrix ingest https://github.com/OWNER/REPO/actions/runs/RUN_ID/attempts/1
 
 ## Terminal Demonstration
 
-The output below is produced directly by the offline synthetic PR fixture ([`benchmarks/report_fixture.py`](benchmarks/report_fixture.py)) with no GitHub token required:
+From a synced checkout, run the [sample-log demo](benchmarks/demo_report.py).
+It invokes the same CLI report pipeline with mocked GitHub responses and
+synthetic CI logs. No API keys required.
 
 ```sh
-uv run --locked pytest tests/test_end_to_end.py
+uv run --locked --offline python benchmarks/demo_report.py
 ```
 
 ```text

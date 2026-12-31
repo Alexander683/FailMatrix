@@ -1,0 +1,25 @@
+name: Bug report
+description: Report a reproducible problem with FailMatrix.
+labels: [bug]
+body:
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Command and steps to reproduce
+      description: Provide a public source URL or a minimal sanitized fixture. Remove tokens, private URLs, and raw logs.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: Mention any unavailable logs, truncation, or workflows that were still running.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: FailMatrix version, Python version, and OS
+      placeholder: FailMatrix 0.1.2, Python 3.11, Windows 11
+    validations:
+      required: true

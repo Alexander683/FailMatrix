@@ -44,6 +44,15 @@ gh api repos/Mohit-25-tech/FailMatrix/actions/permissions/fork-pr-contributor-ap
 | **OpenSSF Scorecard** | `push` to `main`, schedule, manual | N/A | Automatic |
 | **Dependency audit** (`osv-scanner`, advisory) | schedule, manual | N/A | N/A |
 
+The [PR welcome](../.github/workflows/pr-welcome.yml) and
+[path labeler](../.github/workflows/pr-labels.yml) use only GitHub metadata.
+Each needs a maintainer-approved Actions event policy explicitly allowing
+`pull_request_target` for its workflow path on the default branch. Follow
+[GitHub's guidance](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)
+and keep the exception scoped to these two files. The labeler applies existing
+labels only. `documentation` is available, and `area: tests`, `area: ci`, and
+`area: history` are optional labels.
+
 ## Maintainer approval checklist
 
 When an external fork PR opens or receives a new commit (`synchronize`):

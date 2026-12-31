@@ -1,0 +1,17 @@
+name: Contributor task
+description: Propose a small, independently testable contribution.
+body:
+  - type: textarea
+    id: scope
+    attributes:
+      label: Current behavior and scope
+      description: Link related issues and PRs and identify the relevant files.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria and validation commands
+      description: Describe how a contributor can reproduce and verify the change locally.
+    validations:
+      required: true
