@@ -16,6 +16,7 @@
 """Render historical test outcome comparisons."""
 
 import json
+import re
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -76,6 +77,21 @@ def flaky(
     typer.echo(_render(results, markdown=format == "markdown"))
 
 
+def _render_test_id(test_id: str, *, markdown: bool) -> str:
+    # Keep ordinary spaces verbatim, but fold whitespace around tabs and newlines.
+    text = re.sub(
+        r"\s+", lambda m: m[0] if m[0].isprintable() else " ", test_id
+    ).strip()
+    if not markdown:
+        return text
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    delimiter = "`" * (longest + 1)
+    # CommonMark trims one padding space at each end of a code span.
+    if text.startswith("`") or text.endswith("`"):
+        text = f" {text} "
+    return f"{delimiter}{text}{delimiter}"
+
+
 def _render(results: list[dict[str, Any]], *, markdown: bool) -> str:
     if not results:
         return "No imported test outcomes match these filters."
@@ -87,8 +103,9 @@ def _render(results: list[dict[str, Any]], *, markdown: bool) -> str:
     prefix = "- " if markdown else "  "
     for item in results:
         verdict = inline(item["verdict"].replace("_", " "))
+        test_id = _render_test_id(item["test_id"], markdown=markdown)
         title = (
-            f"{inline(item['repository'])} / {inline(item['test_id'])}: "
+            f"{inline(item['repository'])} / {test_id}: "
             f"{verdict} ({inline(item['confidence'])})"
         )
         if markdown:
