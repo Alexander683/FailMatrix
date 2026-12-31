@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.2.0 (Unreleased)
+
+### Added
+
+- Opt-in local SQLite failure history (`--save-history`, `failmatrix history`, plus `init`, `status`, `prune`, and `forget` subcommands) with schema migrations `1 → 2 → 3`, atomic replay, retention pruning (`pr_revisions` included on schema `>= 3`), missing-database hints, pre-flight `--history-db` validation before collection, and `--allow-private-history` gating (#102, #115, #116, #118, #139).
+- Local JUnit XML import for explicit pytest/CI test outcomes via `history import-test-results --junit` (#146).
+- Offline flaky-test detection (`failmatrix flaky`) over operator-trusted manifests with terminal, Markdown, and JSON reports (#123, #144).
+- Cross-PR failure comparison (`failmatrix compare`) supporting explicit PRs, `--discover`, and `--offline` mode with step provenance verification (#124, #143).
+- Multi-failure per-job diagnostics via additive `additional_diagnoses` and `diagnoses_limited` fields, including secondary JS/Node trailing frames (#98, #117).
+- Compact JSON output flag (`--omit-logs`) to drop raw job log bodies while retaining counts, classifications, excerpts, links, and attribution (#103).
+- Possible flaky-behavior attribution when a comparable later attempt passes after a test failure in the same run (#100).
+- Composite GitHub Action (`action.yml`) for artifact-based Markdown reports without checking out untrusted PR code (#90, #91).
+- Offline keyless demo (`benchmarks/demo_report.py`) and contributor scaffolding (issue forms, `GOVERNANCE.md`, devcontainer) (#151).
+
+### Fixed
+
+- Pytest frame extraction, summary context filtering, and grouping accuracy (#88, #89).
+- Unclosed `::group::` markers, runner/Sphinx/HTTP classification, custom container wrapper fallback, and runtime-error priority over echoed shell commands (#86, #93, #97, #152).
+- Bazel summary fingerprinting and explicit target validation (#46, #122).
+- `use_failed_step` fallback on unusable, `5xx`, `429`, and `422` responses (#87, #121).
+- Baseline step-log parity and clearer baseline log reasons (#95, #119).
+- `failed_runs_without_checks` single-attempt reporting and boolean metadata rejection in `is_int` (#84, #85).
+- Early stop of attempt collection when the shared collection budget is exhausted (#147).
+
+### Performance
+
+- ASCII fast path in `clean_text()`, `_RedactedStr` skip tag for repeated redaction passes, and rule-literal pre-filtering in `classify_log()` (#69).
+
+### Security
+
+- Expanded secret redaction for `npm_`, `hf_`, `pypi-AgE*`, `glpat-*`, `sk-proj-`, and `sk-ant-` tokens and dirty dictionary keys (#94, #96, #142).
+
+### CI, tests, and maintenance
+
+- Warning-comment-only contributor management automation (no auto-close, no `contributor-eligibility` commit status publishing, `statuses: write` removed) (#153, #155, #156).
+- Expanded test coverage for GitHub uncovered paths and flaky exclusion logic (#99, #166).
+- Added advisory `dependency-audit.yml` workflow, hardened `check_docs.py`, added Apache 2.0 SPDX headers, removed the legacy Gemini review workflow, fixed PR merge thanks comments, and refreshed README documentation (#92, #101, #125, #126, #127, #138, #140).
+
 ## 0.1.2 (2026-12-29)
 
 ### Fixed
