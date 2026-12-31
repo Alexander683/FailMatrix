@@ -389,7 +389,8 @@ def test_flaky_rejects_invalid_options(tmp_path, options, message):
         app, ["flaky", "--db", str(tmp_path / "history.db"), *options]
     )
     assert result.exit_code == 2
-    assert message in result.stderr
+    plain_stderr = re.sub(r"\x1b\[[0-9;]*m", "", result.stderr)
+    assert message in plain_stderr
 
 
 @pytest.mark.parametrize("schema_one", [False, True], ids=["uninitialized", "schema-1"])
