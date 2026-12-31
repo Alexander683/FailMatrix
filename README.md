@@ -320,7 +320,7 @@ The action runs on Ubuntu, installs pinned `failmatrix==0.1.2` from PyPI in an i
 | `failmatrix history import-test-results <manifest>` | Import trusted explicit test outcomes for a saved job | `--trust-source`, `--allow-private-history`, `--db PATH` (before subcommand) | `main` · [`FLAKY.md`](docs/FLAKY.md) |
 | `failmatrix history prune` | Preview or delete dated records before a UTC date | `--before YYYY-MM-DD`, `--dry-run`, `--confirm`, `--db PATH` (before subcommand) | `main` · [`HISTORY_STORAGE.md`](docs/HISTORY_STORAGE.md) |
 | `failmatrix history forget [repo]` | Delete all history for one repository | `--repo-id ID`, `--confirm`, `--db PATH` (before subcommand) | `main` · [`HISTORY_STORAGE.md`](docs/HISTORY_STORAGE.md) |
-| `failmatrix flaky` | Detect flaky/recurring tests from trusted manifests offline | `--db PATH`, `--repo OWNER/REPO`, `--workflow PATH`, `--test ID`, `--since YYYY-MM-DD`, `--until YYYY-MM-DD`, `--format {terminal,json}` | `main` · [`FLAKY.md`](docs/FLAKY.md) |
+| `failmatrix flaky` | Detect flaky/recurring tests from trusted manifests offline | `--db PATH`, `--repo OWNER/REPO`, `--workflow PATH`, `--test ID`, `--since YYYY-MM-DD`, `--until YYYY-MM-DD`, `--format {terminal,markdown,json}` | `main` · [`FLAKY.md`](docs/FLAKY.md) |
 | `failmatrix compare` | Compare failure signatures across PRs online or offline | `--repo OWNER/REPO`, `--pr N` (repeatable), `--discover`, `--limit 2..10`, `--offline`, `--db PATH`, `--save-history`, `--allow-private-history`, `--anonymous`, `--since`, `--until`, `--format {terminal,markdown,json}` | `main` · [`COMPARISON.md`](docs/COMPARISON.md) |
 
 Run `failmatrix <command> --help` for full option descriptions.

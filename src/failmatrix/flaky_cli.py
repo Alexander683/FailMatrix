@@ -16,8 +16,9 @@
 """Render historical test outcome comparisons."""
 
 import json
+import re
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
@@ -25,6 +26,8 @@ from failmatrix.flaky import detect
 from failmatrix.history.cli import _date, report_error
 from failmatrix.history.models import HistoryError
 from failmatrix.history.storage import SQLiteStore
+from failmatrix.reporting import _inline
+from failmatrix.security import github_source_url
 
 
 def flaky(
@@ -35,12 +38,14 @@ def flaky(
     since: Annotated[str | None, typer.Option(help="Inclusive UTC date.")] = None,
     until: Annotated[str | None, typer.Option(help="Exclusive UTC date.")] = None,
     format: Annotated[
-        str, typer.Option(help="Output format: terminal or json.")
+        str, typer.Option(help="Output format: terminal, markdown, or json.")
     ] = "terminal",
 ) -> None:
     """Compare explicit historical test outcomes offline."""
-    if format not in {"terminal", "json"}:
-        raise typer.BadParameter("Use terminal or json.", param_hint="--format")
+    if format not in {"terminal", "markdown", "json"}:
+        raise typer.BadParameter(
+            "Use terminal, markdown, or json.", param_hint="--format"
+        )
     start = _date(since) if since is not None else None
     end = _date(until) if until is not None else None
     if start is not None and end is not None and start >= end:
@@ -69,24 +74,58 @@ def flaky(
             )
         )
         return
+    typer.echo(_render(results, markdown=format == "markdown"))
+
+
+def _render_test_id(test_id: str, *, markdown: bool) -> str:
+    # Keep ordinary spaces verbatim, but fold whitespace around tabs and newlines.
+    text = re.sub(
+        r"\s+", lambda m: m[0] if m[0].isprintable() else " ", test_id
+    ).strip()
+    if not markdown:
+        return text
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    delimiter = "`" * (longest + 1)
+    # CommonMark trims one padding space at each end of a code span.
+    if text.startswith("`") or text.endswith("`"):
+        text = f" {text} "
+    return f"{delimiter}{text}{delimiter}"
+
+
+def _render(results: list[dict[str, Any]], *, markdown: bool) -> str:
     if not results:
-        typer.echo("No imported test outcomes match these filters.")
-        return
-    typer.echo(
-        "Test outcomes are trusted-source assertions bound to saved GitHub jobs."
-    )
+        return "No imported test outcomes match these filters."
+
+    def inline(value: object) -> str:
+        return _inline(value, markdown=markdown)
+
+    lines = ["Test outcomes are trusted-source assertions bound to saved GitHub jobs."]
+    prefix = "- " if markdown else "  "
     for item in results:
-        typer.echo(
-            f"{item['repository']} / {item['test_id']}: "
-            f"{item['verdict'].replace('_', ' ')} ({item['confidence']})"
+        verdict = inline(item["verdict"].replace("_", " "))
+        test_id = _render_test_id(item["test_id"], markdown=markdown)
+        title = (
+            f"{inline(item['repository'])} / {test_id}: "
+            f"{verdict} ({inline(item['confidence'])})"
         )
+        if markdown:
+            lines.extend(["", f"## {title}", ""])
+        else:
+            lines.append(title)
         passes, failures = item["verified_passes"], item["verified_failures"]
-        typer.echo(f"  {failures} failed / {passes + failures} explicit outcomes")
-        typer.echo(f"  {item['explanation']}")
+        lines.append(
+            f"{prefix}{failures} failed / {passes + failures} explicit outcomes"
+        )
+        lines.append(f"{prefix}{inline(item['explanation'])}")
         for reason, count in item["excluded"].items():
-            typer.echo(f"  Excluded {count}: {reason}")
+            lines.append(f"{prefix}Excluded {count}: {inline(reason)}")
         for evidence in item["evidence"]:
-            typer.echo(
-                f"  {evidence['outcome']}: {evidence['job_url']} "
-                f"(attempt {evidence['attempt']})"
+            url = github_source_url(evidence["job_url"])
+            job = f"Job {inline(evidence['job_id'])}"
+            if url:
+                job = f"[{job}]({url})" if markdown else url
+            lines.append(
+                f"{prefix}{inline(evidence['outcome'])}: {job} "
+                f"(attempt {inline(evidence['attempt'])})"
             )
+    return "\n".join(lines)
