@@ -362,6 +362,12 @@ Observed on public GitHub Actions runs during release audits (live availability 
 | [Apache Arrow Python](https://github.com/apache/arrow/actions/runs/52344053763) | 1 failed job log classified as a test failure; remained ungrouped |
 | [Click workflow](https://github.com/pallets/click/actions/runs/48371594464) | 2 failed jobs formed 1 supported group in Markdown report, flagged incomplete |
 
+In a December 31, 2026 replay of captured public logs, FailMatrix selected
+the undefined-name lint annotation in [PyTorch](https://github.com/pytorch/pytorch/actions/runs/52919587785),
+classified the mypy overload error in [pandas](https://github.com/pandas-dev/pandas/actions/runs/52925455520),
+and recognized the squash requirement in [JAX](https://github.com/jax-ml/jax/actions/runs/52869190529).
+The workflow reports remained incomplete.
+
 ## Roadmap
 
 | Status | Highlights |
