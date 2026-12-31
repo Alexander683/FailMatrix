@@ -1,0 +1,67 @@
+name: Contributor management
+
+on:
+  issue_comment:
+    types: [created, edited, deleted]
+  issues:
+    types: [assigned, unassigned, closed, reopened]
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited, closed, ready_for_review]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "25 8 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: contributor-management
+  queue: max
+
+jobs:
+  assignments:
+    if: >-
+      github.repository == 'Mohit-25-tech/FailMatrix' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'issue_comment' && github.event.action == 'created' &&
+        !github.event.issue.pull_request && github.event.comment.user.type == 'User'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Process issue commands and inactivity
+        run: python .github/scripts/contributor_management.py issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  eligibility:
+    needs: assignments
+    if: >-
+      always() && !cancelled() &&
+      github.repository == 'Mohit-25-tech/FailMatrix' &&
+      (github.event_name != 'issue_comment' || github.event.comment.user.type == 'User')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Refresh contributor eligibility commit statuses
+        run: python .github/scripts/contributor_management.py eligibility
+        env:
+          GH_TOKEN: ${{ github.token }}
