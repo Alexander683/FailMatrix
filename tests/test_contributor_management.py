@@ -151,7 +151,6 @@ def test_pr_eligibility_blocks_missing_invalid_and_duplicate_issues():
         False,
     ]
     assert "PR #4" in results[5][1]
-    assert MODULE["eligibility_statuses"](pulls, results)["a" * 40][0] is False
 
 
 def test_exception_requires_current_maintainer_access_and_can_be_revoked():
@@ -307,10 +306,6 @@ def test_events_warn_open_ineligible_prs_without_closing(event_name, action, res
         "pulls/43": unrelated,
         "issues/7": issue(alice) if resolved else issue(),
         "issues/8": issue(),
-        "commits/" + "a" * 40 + "/status": {"statuses": []},
-        "commits/" + "b" * 40 + "/status": {"statuses": []},
-        "statuses/" + "a" * 40: {},
-        "statuses/" + "b" * 40: {},
     }[path]
     event = {"action": action, "issue": {"number": 7}, "pull_request": candidate}
     MODULE["run"](
@@ -416,7 +411,7 @@ def test_stale_unassign_cannot_remove_a_new_claim():
     assert all(len(call.args) == 1 for call in api.request.call_args_list)
 
 
-def test_eligibility_refreshes_after_assignment_changes_and_skips_old_status():
+def test_eligibility_warnings_stop_after_assignment_without_posting_statuses():
     api = Mock(repo="owner/repo")
     candidate = {
         **pull(42, "Fixes #7"),
@@ -426,39 +421,28 @@ def test_eligibility_refreshes_after_assignment_changes_and_skips_old_status():
     saved = {}
 
     def request(path, method="GET", body=None, **kwargs):
+        assert method == "GET"
+        assert "statuses/" not in path and not path.endswith("/status")
         if path == "pulls?state=open&per_page=100":
             return [candidate]
         if path == "pulls/42":
             return candidate
-        if path == "issues/7":
-            return issue(alice) if saved else issue()
-        if path.startswith("commits/"):
-            sha = path.split("/")[1]
-            if sha not in states:
-                return {"statuses": []}
-            return {"statuses": [states[sha]]}
-        assert method == "POST" and path.startswith("statuses/")
-        assert body["context"] == "contributor-eligibility"
-        states[path.split("/")[1]] = {
-            **body,
-            "creator": {"login": "github-actions[bot]"},
-            "created_at": "2026-01-30T00:00:00Z",
-        }
+        assert path == "issues/7"
+        return issue(alice) if saved else issue()
 
-    states = {}
     api.comments.return_value = []
     api.request.side_effect = request
     now = datetime(2026, 1, 30, tzinfo=UTC)
     recheck = MODULE["run"]
     recheck(api, "eligibility", "issues", {"action": "unassigned"}, now)
-    assert {item["state"] for item in states.values()} == {"failure"}
+    api.comment.assert_called_once()
+    assert (
+        "[#7](https://github.com/owner/repo/issues/7)" in api.comment.call_args.args[1]
+    )
+    api.comment.reset_mock()
     saved["assignment"] = True
     recheck(api, "eligibility", "issues", {"action": "assigned"}, now)
-    assert {item["state"] for item in states.values()} == {"success"}
-    assert set(states) == {"a" * 40, "b" * 40}
-    api.request.reset_mock()
-    recheck(api, "eligibility", "issues", {"action": "assigned"}, now)
-    assert all(len(call.args) == 1 for call in api.request.call_args_list)
+    api.comment.assert_not_called()
 
 
 def test_management_workflow_only_checks_out_trusted_main():
@@ -471,7 +455,7 @@ def test_management_workflow_only_checks_out_trusted_main():
     jobs = workflow["jobs"]
     assert jobs["assignments"]["permissions"]["issues"] == "write"
     assert "statuses" not in jobs["assignments"]["permissions"]
-    assert jobs["eligibility"]["permissions"]["statuses"] == "write"
+    assert "statuses" not in jobs["eligibility"]["permissions"]
     assert jobs["eligibility"]["permissions"]["issues"] == "read"
     assert jobs["eligibility"]["permissions"]["pull-requests"] == "write"
     for job in jobs.values():
