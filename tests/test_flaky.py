@@ -22,6 +22,7 @@ from dataclasses import replace
 import pytest
 from typer.testing import CliRunner
 
+from failmatrix import flaky
 from failmatrix.cli import app
 from failmatrix.flaky import detect
 from failmatrix.history import storage
@@ -421,3 +422,110 @@ def test_flaky_empty_results(tmp_path, output_format):
         assert report["results"] == []
     else:
         assert "No imported test outcomes match these filters." in result.stdout
+
+
+def observation(**overrides):
+    """One test outcome row as ``SQLiteStore.test_results`` yields it."""
+    row = {
+        "repository_id": REPO.github_id,
+        "repository": REPO.slug,
+        "workflow_id": 10,
+        "workflow_path": ".github/workflows/test.yml",
+        "head_sha": SHA,
+        "test_id": TEST,
+        "run_id": 100,
+        "attempt": 1,
+        "job_id": 201,
+        "step_number": 2,
+        "outcome": "failed",
+        "context_conflict": 0,
+        "attempt_status": "completed",
+        "attempt_conclusion": "failure",
+        "job_status": "completed",
+        "job_conclusion": "failure",
+        "job_name_count": 1,
+        "event": "push",
+        "job_name": "tests (3.11)",
+        "configuration": json.dumps(
+            {
+                "group": 1,
+                "labels": ["ubuntu-latest"],
+                "steps": [[1, "Checkout", "success"], [2, "pytest", "failure"]],
+            }
+        ),
+        "referenced_workflows": "[]",
+        "started_at": DATE,
+        "context_digest": "c" * 64,
+        "report_id": 1,
+        "complete": 0,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_ambiguous_job_names_are_excluded():
+    rows = [
+        observation(job_name_count=2),
+        observation(
+            job_name_count=2, report_id=2, job_id=202, attempt=2, outcome="passed"
+        ),
+    ]
+    (result,) = detect(rows)
+    assert result["excluded"] == {"ambiguous job name": 2}
+    assert result["verified_passes"] == result["verified_failures"] == 0
+    assert result["failure_frequency"] is None
+    assert result["verdict"] == "insufficient_evidence"
+    assert result["evidence"] == []
+
+
+@pytest.mark.parametrize("prior_result", ["failure", "cancelled"])
+def test_non_comparable_prior_step_outcomes_are_excluded(prior_result):
+    steps = [[1, "Checkout", prior_result], [2, "pytest", "failure"]]
+    row = observation(
+        configuration=json.dumps(
+            {"group": 1, "labels": ["ubuntu-latest"], "steps": steps}
+        )
+    )
+    (result,) = detect([row])
+    assert result["excluded"] == {"test step did not execute in a comparable setup": 1}
+    assert result["verified_passes"] == result["verified_failures"] == 0
+    assert result["failure_frequency"] is None
+    assert result["verdict"] == "insufficient_evidence"
+    assert result["evidence"] == []
+
+
+@pytest.mark.parametrize(
+    "configuration",
+    ["{not json", json.dumps({"group": 1, "labels": []})],
+    ids=["malformed-json", "missing-steps"],
+)
+def test_invalid_saved_configuration_is_excluded(configuration):
+    (result,) = detect([observation(configuration=configuration)])
+    assert result["excluded"] == {"invalid saved execution metadata": 1}
+    assert result["verified_passes"] == result["verified_failures"] == 0
+    assert result["failure_frequency"] is None
+    assert result["verdict"] == "insufficient_evidence"
+    assert result["evidence"] == []
+
+
+def test_observation_limit_raises_history_error(monkeypatch):
+    monkeypatch.setattr(flaky, "_MAX_OBSERVATIONS", 1)
+    rows = [
+        observation(),
+        observation(report_id=2, test_id="tests/test_cart.py::test_remove"),
+    ]
+    with pytest.raises(HistoryError, match="Too many test observations"):
+        detect(rows)
+
+
+def test_duplicate_samples_in_one_attempt_are_excluded():
+    rows = [
+        observation(job_id=201, outcome="failed"),
+        observation(report_id=2, job_id=202, outcome="passed"),
+    ]
+    (result,) = detect(rows)
+    assert result["excluded"] == {"ambiguous samples in one attempt": 2}
+    assert result["verified_passes"] == result["verified_failures"] == 0
+    assert result["failure_frequency"] is None
+    assert result["verdict"] == "insufficient_evidence"
+    assert result["evidence"] == []
