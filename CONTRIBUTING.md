@@ -63,6 +63,30 @@ claims and test results yourself, and disclose substantial generated code or
 analysis in the PR. Keep secrets, private logs, and contributor data out of
 external tools. Include the commands you ran and their actual results.
 
+## Claim an issue and open a PR
+
+- Comment `/assign` on an open, unassigned issue labeled `good first issue`
+  or `help wanted`. The bot confirms the claim or explains why it could not
+  claim the issue. Use `/unassign` to release only your own assignment.
+- Open one PR per issue. Put `Fixes #NUMBER` on its own line in the PR body and
+  keep the issue open until the PR lands. The eligibility status explains
+  missing references, missing assignments, and earlier eligible PRs.
+- If the change needs an exception, ask the repository owner or a maintainer
+  with admin or maintain access. They can comment
+  `/eligibility-exception REASON` on the PR and revoke it with
+  `/eligibility-normal`. Exceptions cover eligibility only.
+- The bot may remind self-assigned contributors after seven inactive days.
+  After fourteen inactive days and at least one day of notice, it may release
+  the claim if there is no linked open PR. An issue update in a comment or
+  ongoing linked PR work keeps the claim active. Maintainer assignments are
+  managed manually.
+- First-time PR authors receive a welcome. Merged PRs use the existing
+  thank-you workflow. External fork CI still needs maintainer approval for
+  each updated commit.
+
+See [CI approval and eligibility setup](docs/CI_APPROVAL.md) for activation
+and required checks.
+
 ## CI and required merge checks
 
 For pull requests into `main`, configure the branch ruleset to require `quality`,

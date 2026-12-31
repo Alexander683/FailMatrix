@@ -49,9 +49,29 @@ The [PR welcome](../.github/workflows/pr-welcome.yml) and
 Each needs a maintainer-approved Actions event policy explicitly allowing
 `pull_request_target` for its workflow path on the default branch. Follow
 [GitHub's guidance](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)
-and keep the exception scoped to these two files. The labeler applies existing
+and scope the exception to the workflow files that need it. The labeler applies existing
 labels only. `documentation` is available, and `area: tests`, `area: ci`, and
 `area: history` are optional labels.
+
+## Activate contributor eligibility
+
+1. Approve an Actions event policy for `.github/workflows/contributor-management.yml`
+   scoped to `pull_request_target`. The jobs check out only trusted `main`
+   with credential persistence disabled.
+2. Run **Contributor management** on `main` and verify the
+   `contributor-eligibility` status appears on an open PR. Verify an ineligible
+   PR fails and an eligible one succeeds before requiring it.
+3. Add only `contributor-eligibility` to the existing `Protect main` required
+   status checks. Choose the verified GitHub Actions source and retain the
+   current checks, CodeQL rules, and fork approval policy.
+
+Eligibility is a separate status from review and CI. Check it and the issue
+assignment before approving external fork CI or merging. The bot requests
+neither approval nor merge. PR changes, assignment changes, and maintainer
+commands refresh eligibility. The scheduled run and workflow dispatch
+reconcile missed events. GitHub applies statuses asynchronously, so wait
+for a fresh run after editing a PR or assignment. The automation serializes
+its own changes, while concurrent manual edits remain possible.
 
 ## Maintainer approval checklist
 
