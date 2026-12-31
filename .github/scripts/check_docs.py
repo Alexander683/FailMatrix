@@ -21,8 +21,24 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from urllib.parse import unquote
 
-_MD_LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+# Backticks after a backslash, in a link destination or in an HTML tag are ordinary
+# characters, so match those first.
+_INLINE_TOKEN = re.compile(
+    r"""
+    \\[^\w\s]
+    | \]\(\s*(?:<[^<>\n]*>|[^\s<()][^\s()]*)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)
+    | </?[A-Za-z][\w-]*
+      (?:\s+[\w:.-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*/?>
+    | `+
+    """,
+    re.VERBOSE,
+)
+# Lines that begin a new block. An inline code span ends with its block.
+_BLOCK_START = re.compile(r"^\s*(?:$|#{1,6}\s|[-*+]\s|\d+[.)]\s|\||=+\s*$|-+\s*$)")
+_HEADING_LINE = re.compile(r"^\s*#{1,6}\s")
+_MD_LINK = re.compile(r"\[[^\]]*\]\((<[^>]+>|[^)]+)\)")
 _HTML_ATTR = re.compile(r'(?:href|src)="([^"]+)"')
 _HEADING = re.compile(r"^#{1,6}\s+(.+)$")
 _FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
@@ -42,16 +58,44 @@ def _strip_fenced_blocks(text: str) -> str:
             elif token[0] == fence_char and len(token) >= fence_len:
                 fence_char = None
                 fence_len = 0
+            kept.append("")  # Keep the paragraphs around the block apart
             continue
         if fence_char is None:
             kept.append(line)
     return "\n".join(kept)
 
 
+def _blank_code_spans(block: str) -> str:
+    kept: list[str] = []
+    position = 0
+    while token := _INLINE_TOKEN.search(block, position):
+        end = token.end()
+        if token[0].startswith("`"):
+            closing = re.compile(rf"(?<!`){token[0]}(?!`)").search(block, end)
+            if closing:
+                kept.append(block[position : token.start()] + " ")
+                position = closing.end()
+                continue
+        kept.append(block[position:end])
+        position = end
+    kept.append(block[position:])
+    return "".join(kept)
+
+
+def _strip_inline_code(text: str) -> str:
+    blocks: list[list[str]] = [[]]
+    for line in text.splitlines():
+        after_heading = blocks[-1] and _HEADING_LINE.match(blocks[-1][-1])
+        if after_heading or _BLOCK_START.match(line):
+            blocks.append([])
+        blocks[-1].append(line)
+    return "\n".join(_blank_code_spans("\n".join(block)) for block in blocks)
+
+
 def _slugify(heading: str) -> str:
     slug = heading.strip().lower()
-    slug = re.sub(r"[^\w\s-]", "", slug)
-    return re.sub(r"\s+", "-", slug)
+    slug = re.sub(r"[^\w -]", "", slug)
+    return slug.replace(" ", "-")
 
 
 def _anchors(markdown: str) -> set[str]:
@@ -83,17 +127,24 @@ def validate_repo(root: Path) -> list[str]:
     for path in md_files:
         cleaned = _strip_fenced_blocks(path.read_text(encoding="utf-8"))
         rel = path.relative_to(root).as_posix()
+        cleaned = _strip_inline_code(cleaned)
         links = [*_MD_LINK.findall(cleaned), *_HTML_ATTR.findall(cleaned)]
         for raw_link in links:
             target = raw_link.strip()
+            if target.startswith("<") and target.endswith(">"):
+                target = target[1:-1]
             if not target or target.startswith(("http://", "https://", "mailto:")):
                 continue
             file_part, has_hash, anchor = target.partition("#")
             if not file_part:
                 resolved = path.resolve()
             else:
-                resolved = (path.parent / file_part).resolve()
-                if not resolved.exists():
+                try:
+                    resolved = (path.parent / unquote(file_part)).resolve()
+                    exists = resolved.exists()
+                except (OSError, ValueError):  # For example, a NUL character
+                    exists = False
+                if not exists:
                     errors.append(f"{rel}: missing target '{raw_link}'")
                     continue
             if has_hash and resolved in anchor_cache:
