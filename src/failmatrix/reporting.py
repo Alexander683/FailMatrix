@@ -1,3 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Mohit Nirmal and FailMatrix contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Build and render a local report from collected evidence."""
 
 import re
@@ -8,7 +23,7 @@ from typing import Any
 
 from failmatrix.attribution import Attribution
 from failmatrix.classification import Classification
-from failmatrix.github import FAILED, Evidence
+from failmatrix.github import FAILED, NON_PASSING_WORKFLOW, Evidence
 from failmatrix.grouping import Grouping, JobKey
 from failmatrix.security import Redactor, github_source_url
 
@@ -55,24 +70,35 @@ def build_report(
     classifications: dict[JobKey, Classification],
     attribution: Attribution,
     redactor: Redactor,
+    *,
+    include_logs: bool = True,
 ) -> Report:
     payload = asdict(evidence)
     payload["grouping"] = asdict(grouping)
     payload["attribution"] = asdict(attribution)
     log_counts: Counter[str] = Counter()
+    diagnoses_limited = False
     attempts = failed_attempts = 0
     jobs = failed_runs_without_checks = 0
     workflow_failures = []
+    action_required = False
     for run in payload["runs"]:
         latest = run["metadata"].get("run_attempt", 1)
+        latest_failed = False
         latest_has_failed_check = False
+        action_required |= run["metadata"].get("conclusion") == "action_required"
         attempts += len(run["attempts"])
         for attempt in run["attempts"]:
             jobs += len(attempt["jobs"])
             outcome = attempt["metadata"].get("conclusion")
+            action_required |= outcome == "action_required"
             if outcome in FAILED:
                 failed_attempts += 1
-            if not attempt["jobs"] and outcome in FAILED:
+                # A direct link can omit the latest attempt and all its jobs.
+                if attempt["number"] == latest:
+                    latest_failed = True
+            # Keep blocked attempts visible in the existing JSON detail list.
+            if not attempt["jobs"] and outcome in NON_PASSING_WORKFLOW:
                 run_id = run["metadata"]["id"]
                 number = attempt["number"]
                 root = f"https://github.com/{evidence.target.repository}/actions/runs"
@@ -85,6 +111,8 @@ def build_report(
                     }
                 )
             for job in attempt["jobs"]:
+                if not include_logs:
+                    job.pop("log", None)
                 key = (run["metadata"]["id"], attempt["number"], job["metadata"]["id"])
                 result = classifications.get(key)
                 if result is not None:
@@ -92,7 +120,8 @@ def build_report(
                         latest_has_failed_check = True
                     job["classification"] = asdict(result)
                     log_counts[result.evidence_status] += 1
-        if run["metadata"].get("conclusion") in FAILED and not latest_has_failed_check:
+                    diagnoses_limited |= result.diagnoses_limited
+        if latest_failed and not latest_has_failed_check:
             failed_runs_without_checks += 1
     verdicts = payload["attribution"]["verdicts"]
     groups_by_id = {group.group_id: group for group in grouping.groups}
@@ -120,13 +149,15 @@ def build_report(
         or not evidence.runs
         or not jobs
         or bool(failed_runs_without_checks)
+        or action_required
         or any(run.metadata.get("status") != "completed" for run in evidence.runs)
         or any(status != "downloaded" for status in log_counts)
+        or diagnoses_limited
         or bool(grouping.ungrouped)
         or any(item["verdict"] == "inconclusive" for item in verdicts)
     )
     next_steps = []
-    if any(item["conclusion"] == "action_required" for item in workflow_failures):
+    if action_required:
         next_steps.append(
             "Open the affected Actions runs to check for approval or policy blocks."
         )
@@ -295,6 +326,30 @@ def render_text(report: Report, *, markdown: bool = False) -> str:
                 f"{line} · {inline(item['reason'].replace('_', ' '))}"
                 + (f" · {inline(advice)}" if advice else "")
             )
+    diagnoses = []
+    for run in report.get("runs", []):
+        for attempt in run["attempts"]:
+            for job in attempt["jobs"]:
+                result = job.get("classification", {})
+                extra = result.get("additional_diagnoses", ())
+                if not extra and not result.get("diagnoses_limited"):
+                    continue
+                label = f"Job {job['metadata']['id']}"
+                status = inline(result["evidence_status"].replace("_", " "))
+                if job.get("log_scope") == "failed_step":
+                    status += ", failed step only"
+                for item in extra:
+                    context = item["test_id"] or item["failed_step"]
+                    context = f" ({inline(context)})" if context else ""
+                    diagnoses.append(
+                        f"- {label} [{status}] {inline(item['category'])}{context}: "
+                        f"{inline(item['message'])}"
+                    )
+                if result.get("diagnoses_limited"):
+                    diagnoses.append(f"- {label}: Additional diagnoses were limited.")
+    if diagnoses:
+        title = "Additional job diagnoses"
+        lines.extend(["", f"## {title}" if markdown else title, "", *diagnoses])
     notes = report["notes"]
     if notes and markdown:
         lines.extend(["", "## Collection notes", ""])

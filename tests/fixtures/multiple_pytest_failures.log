@@ -1,0 +1,6 @@
+FAILED tests/io/test_csv.py::test_quoted_values - AssertionError: quoted value was converted
+FAILED tests/io/test_csv.py::test_quoted_values - AssertionError: quoted value was converted
+Traceback (most recent call last):
+  File "tests/test_sparse.py", line 42, in test_sparse_slice
+E   NotImplementedError: 1D sparse slices require explicit indices
+##[error]Process completed with exit code 1.

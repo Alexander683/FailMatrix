@@ -1,3 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Mohit Nirmal and FailMatrix contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """End-to-end checks for the installed CLI and release benchmark."""
 
 import json
@@ -8,6 +23,8 @@ import sys
 from pathlib import Path
 
 from report_fixture import rerun_report, run_case
+
+from failmatrix.reporting import render_text
 
 
 def test_direct_failed_attempt_keeps_latest_passing_run_result():
@@ -28,12 +45,31 @@ def test_earlier_failed_checks_do_not_cover_a_rerun_without_jobs():
     assert summary["analysis_status"] == "incomplete"
 
 
-def test_direct_link_cannot_supply_checks_for_a_later_failed_attempt():
-    summary = rerun_report("failure", "/attempts/1")["summary"]
+def test_direct_link_does_not_infer_missing_checks_for_an_uncollected_attempt():
+    report = rerun_report("failure", "/attempts/1")
+    summary = report["summary"]
+    assert [a["number"] for a in report["runs"][0]["attempts"]] == [1]
+    assert summary["failed_run_count"] == 1
     assert summary["failed_attempt_count"] == 1
-    assert summary["failed_runs_without_checks"] == 1
+    assert summary["failed_check_count"] == 1
+    assert summary["failed_runs_without_checks"] == 0
     assert summary["workflow_failures_without_jobs"] == []
     assert summary["analysis_status"] == "incomplete"
+    for markdown in (False, True):
+        text = render_text(report, markdown=markdown)
+        assert "Runs whose latest attempt failed: 1 of 1." in text
+        assert "Latest run failures without recorded failed checks" not in text
+
+
+def test_direct_link_to_the_latest_failed_attempt_reports_its_missing_checks():
+    report = rerun_report("failure", "/attempts/2")
+    summary = report["summary"]
+    assert summary["failed_runs_without_checks"] == 1
+    assert summary["workflow_failures_without_jobs"][0]["attempt"] == 2
+    for markdown in (False, True):
+        assert "Latest run failures without recorded failed checks: 1." in render_text(
+            report, markdown=markdown
+        )
 
 
 def test_report_benchmark_runs_without_the_test_tree(tmp_path):

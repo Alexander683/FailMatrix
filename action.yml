@@ -1,0 +1,39 @@
+name: FailMatrix CI diagnostics
+description: Generate a Markdown report for a GitHub pull request or workflow run.
+inputs:
+  url:
+    description: HTTPS GitHub.com pull request or Actions run URL.
+    required: true
+  token:
+    description: GitHub token with read access to the target repository.
+    required: true
+outputs:
+  report-path:
+    description: Absolute path to the Markdown report, or empty on report failure.
+    value: ${{ steps.report.outputs.report-path }}
+  status:
+    description: Collection status (complete_for_collected_runs, incomplete, or error).
+    value: ${{ steps.report.outputs.status }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.11"
+    - name: Install pinned FailMatrix
+      id: install
+      shell: bash
+      run: |
+        venv="$(mktemp -d "$RUNNER_TEMP/failmatrix-venv.XXXXXXXX")"
+        python -I -m venv "$venv"
+        "$venv/bin/python" -I -m pip --isolated --disable-pip-version-check install \
+          --index-url https://pypi.org/simple --only-binary=:all: failmatrix==0.1.2
+        printf 'python=%s\n' "$venv/bin/python" >> "$GITHUB_OUTPUT"
+    - name: Generate FailMatrix report
+      id: report
+      shell: bash
+      env:
+        FAILMATRIX_PYTHON: ${{ steps.install.outputs.python }}
+        FAILMATRIX_URL: ${{ inputs.url }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: '"$FAILMATRIX_PYTHON" -I "$GITHUB_ACTION_PATH/.github/scripts/action_report.py"'

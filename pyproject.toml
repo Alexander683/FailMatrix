@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "failmatrix"
-version = "0.1.1"
+version = "0.1.2"
 description = "Local diagnostics for GitHub pull request CI failures."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -12,6 +12,7 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 dependencies = [
     "httpx>=0.28,<1",
+    "pyyaml>=6.0.2,<7",
     "rich>=13,<16",
     "typer>=0.16,<1",
 ]
@@ -31,6 +32,7 @@ dev = [
     "pytest>=8,<10",
     "ruff>=0.11,<1",
     "twine>=7.0.0",
+    "types-pyyaml>=6.0.12.20261229",
 ]
 
 [tool.hatch.build.targets.sdist]

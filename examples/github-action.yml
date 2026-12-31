@@ -1,0 +1,33 @@
+name: Diagnose CI with FailMatrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: PR or workflow run URL in this repository
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Generate report
+        id: failmatrix
+        uses: Mohit-25-tech/FailMatrix@REPLACE_WITH_REVIEWED_COMMIT_SHA
+        with:
+          url: ${{ inputs.target }}
+          token: ${{ github.token }}
+      - name: Upload diagnostic report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failmatrix-report
+          path: ${{ steps.failmatrix.outputs.report-path }}
+          if-no-files-found: error
+          retention-days: 1

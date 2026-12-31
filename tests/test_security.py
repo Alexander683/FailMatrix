@@ -1,9 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Mohit Nirmal and FailMatrix contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import httpx
 import pytest
 
 from failmatrix import github
 from failmatrix.github import GitHubClient, GitHubError, parse_target
-from failmatrix.security import Redactor, github_source_url
+from failmatrix.security import Redactor, clean_text, github_source_url
 
 RUN = "https://github.com/org/repo/actions/runs/10"
 
@@ -55,6 +70,99 @@ def test_redactor_removes_control_sequences_credentials_and_signed_queries():
     ):
         assert value not in safe
     assert "[redacted]" in safe
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["\x1b[31mapi_key\x1b[0m", "pass\u200bword", "client\0_secret", "\x9b1mtoken"],
+)
+def test_redactor_matches_secret_keys_after_cleaning_them(key):
+    assert Redactor().data({key: "private", "plain": "text"}) == {
+        clean_text(key): "[redacted]",
+        "plain": "text",
+    }
+
+
+def test_redactor_matches_a_secret_key_that_contains_the_local_token():
+    data = {"fixture_password": "private"}
+    assert Redactor("fixture").data(data) == {"[redacted]_password": "[redacted]"}
+
+
+# Joined here, so that no scanner takes the source for a leak.
+@pytest.mark.parametrize(
+    "token",
+    [
+        "pypi-" + "AgEIcHlwaS5vcmc" + "aB3_-" * 12,
+        "npm_" + "aB3x" * 9,
+        "hf_" + "aB" * 17,
+        "glpat-" + "aB3x" * 5,
+        "glpat-" + "aB3x" * 4 + "aB3-",
+        "glpat-" + "aB3_" * 10 + ".01" + "0a1b2c3",
+        "glpat-" + "aB3_" * 10 + ".01" + ".0a1b2c3d4",
+    ],
+)
+def test_redactor_removes_bare_package_and_model_tokens(token):
+    redactor = Redactor()
+    assert redactor.text(f"push with {token}, failed") == "push with [redacted], failed"
+    assert redactor.data({"caption": [token]}) == {"caption": ["[redacted]"]}
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "sk-proj-" + "AbCdEf0123456789_-" * 2,
+        "sk-ant-api03-" + "AbCdEf0123456789_-" * 2,
+        "sk-proj-" + "AbCdEf0123456789_-" * 2 + "-",
+        "sk-ant-api03-" + "AbCdEf0123456789_-" * 2 + "_",
+    ],
+)
+def test_redactor_removes_bare_llm_api_keys_in_text_and_data(token):
+    redactor = Redactor()
+    assert redactor.text(f'"{token}", then {token}!') == (
+        '"[redacted]", then [redacted]!'
+    )
+    assert redactor.data({"log": [f"before {token} after"]}) == {
+        "log": ["before [redacted] after"]
+    }
+
+
+def test_redactor_removes_bare_llm_api_keys_from_ci_log_text():
+    raw = (
+        "start sk-proj-AbCdEf0123456789AbCdEf0123456789 end\n"
+        "quoted: 'sk-ant-api03-AbCdEf0123456789AbCdEf0123456789'\n"
+    )
+    with httpx.Client() as http:
+        result = GitHubClient(http).log_text(raw.encode(), "complete")
+    assert result == ("start [redacted] end\nquoted: '[redacted]'\n")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "sk-proj-name",
+        "task-ant-colony",
+        "risk-proj-" + "AbCdEf0123456789AbCdEf0123456789",
+        "sk-ant-api03-short",
+        "xsk-proj-" + "AbCdEf0123456789AbCdEf0123456789",
+    ],
+)
+def test_redactor_keeps_short_or_prose_llm_key_lookalikes(value):
+    assert Redactor().text(value) == value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "pypi-publish and pypi-attestations-with-a-very-long-package-name",
+        "pypi-AgE",
+        "npm_config_registry npm_lifecycle_event npm_package_dependencies_typescript",
+        "hf_hub_download hf_transfer hf_AutoModelForConditionalGenerationConfig",
+        "glpat-short and my-glpat-prefix",
+    ],
+)
+def test_redactor_keeps_words_that_only_look_like_tokens(value):
+    assert Redactor().text(value) == value
+    assert Redactor().data({"caption": value}) == {"caption": value}
 
 
 @pytest.mark.parametrize(
@@ -166,6 +274,77 @@ def test_metadata_limit_stops_streaming_and_omits_body(monkeypatch):
         with pytest.raises(GitHubError, match="size limit") as error:
             GitHubClient(http).collect(parse_target(RUN))
     assert "private-response" not in str(error.value)
+
+
+def test_clean_text_fast_path_matches_unicode_category_filtering():
+    import unicodedata
+
+    def reference(value: str) -> str:
+        from failmatrix.security import _ESCAPE
+
+        cleaned = _ESCAPE.sub("", value).replace("\r\n", "\n").replace("\r", "")
+        return "".join(
+            char
+            for char in cleaned
+            if char in "\n\t" or unicodedata.category(char) not in {"Cc", "Cf", "Cs"}
+        )
+
+    samples = [
+        "plain printable ASCII\nwith\ttabs and spaces\n",
+        "windows\r\ncrlf\rline\n",
+        "\x1b[31mred error\x1b[0m\x07\x00\x7f\n",
+        "café ✓ \u202ebidi\u200bzero\x9b31mhidden\n",
+    ]
+    for sample in samples:
+        assert clean_text(sample) == reference(sample)
+
+
+def test_redactor_skips_same_token_recheck_but_redacts_new_or_unredacted_text():
+    from dataclasses import asdict
+
+    from failmatrix.security import Redactor
+
+    pad = "INFO progress step running ok value=42 path=/work/src/a.py\n"
+    raw = pad * 20 + "Authorization: Bearer secret-bearer\n"
+    r1 = Redactor("tok-one")
+    r2 = Redactor("tok-one")
+    r_other = Redactor("tok-two")
+
+    first = r1.text(raw)
+    assert "secret-bearer" not in first
+    # Same-token redactor reuses the already-redacted string (including via asdict).
+    assert r2.text(first) is first
+    copied = asdict(github.Job(metadata={"id": 1}, log=first))
+    assert copied["log"] is first
+    assert r2.data(copied, reuse_lists=True)["log"] is first
+
+    # Plain, mutated, and different-token strings still go through redaction.
+    mutated = first + "api_key=leaked-value\n"
+    assert "leaked-value" not in r2.text(mutated)
+    with_second = r1.text(pad * 20 + "tok-two leaked\n")
+    assert "tok-two" not in r_other.text(with_second)
+
+
+def test_redactor_handles_long_keyword_free_line_with_label_elsewhere():
+    long_line = "a" * (512 * 1024)
+    raw = f"{long_line}\npassword=super-secret-value\n"
+    redacted = Redactor().text(raw)
+    assert redacted == f"{long_line}\npassword=[redacted]\n"
+
+
+@pytest.mark.parametrize(
+    ("raw", "secret"),
+    [
+        ("plain line\npa\u017f\u017fword=MYSECRET\n", "MYSECRET"),
+        ("to\u212aen=KELVINSECRET", "KELVINSECRET"),
+        ("Ba\u017fic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+        ("coo\u212aie: session=COOKIEVAL", "COOKIEVAL"),
+    ],
+)
+def test_redactor_handles_unicode_casefold_secret_labels(raw, secret):
+    redacted = Redactor().text(raw)
+    assert secret not in redacted
+    assert "[redacted]" in redacted
 
 
 def test_invalid_baseline_list_returns_safe_error():

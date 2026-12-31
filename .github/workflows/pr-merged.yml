@@ -1,0 +1,86 @@
+name: Thank merged PR contributors
+
+# GitHub requires an explicit pull_request_target event policy scoped to
+# this workflow path. Keep contributor CI approval settings unchanged.
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions: {}
+
+concurrency:
+  group: merged-pr-thanks-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  thank:
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.user.type == 'User' &&
+      !endsWith(github.event.pull_request.user.login, '[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Thank the PR author once
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          pr = event["pull_request"]
+          author = pr["user"].get("login") or ""
+          if (
+              event["action"] != "closed"
+              or pr.get("merged") is not True
+              or pr["user"].get("type") != "User"
+              or not re.fullmatch(r"[A-Za-z0-9-]{1,39}", author)
+          ):
+              raise SystemExit(0)
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          number = pr["number"]
+          if type(number) is not int or number < 1:
+              raise SystemExit("Invalid pull request number")
+
+          marker = "<!-- failmatrix:merged-pr-thanks -->"
+          endpoint = f"repos/{repo}/issues/{number}/comments"
+          # Only a marker from the repository's Actions bot counts.
+          seen = subprocess.check_output(
+              [
+                  "gh", "api", "--paginate", f"{endpoint}?per_page=100", "--jq",
+                  f'any(.[]; .user.login == "github-actions[bot]" and '
+                  f'(.body | contains({json.dumps(marker)})))',
+              ],
+              text=True,
+              timeout=60,
+          )
+          if "true" not in seen.splitlines():
+              subprocess.run(
+                  [
+                      "gh", "api", "--method", "POST", endpoint, "--raw-field",
+                      'body=Successfully merged! \U0001f389\n'
+                      '\n'
+                      f'Thank you @{author} for contributing to FailMatrix.\n'
+                      'Your time and effort in improving this project\n'
+                      'are truly appreciated.\n'
+                      '\n'
+                      'If you find FailMatrix useful, consider giving the\n'
+                      '[repository a star](https://github.com/Mohit-25-tech/FailMatrix) \u2b50\n'
+                      'to support the project.\n'
+                      '\n'
+                      'Looking forward to your future contributions! \U0001f680\n'
+                      '\n'
+                      f"{marker}",
+                  ],
+                  stdout=subprocess.DEVNULL,
+                  check=True,
+                  timeout=30,
+              )

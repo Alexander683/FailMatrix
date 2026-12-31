@@ -1,7 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Mohit Nirmal and FailMatrix contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import httpx
 import pytest
+from report_fixture import workflow_payload
 
-from failmatrix.attribution import _fetches_refspec, attribute_failures
+from failmatrix import attribution, github
+from failmatrix.attribution import _fetches_refspec, _steps, attribute_failures
 from failmatrix.github import (
     Attempt,
     Evidence,
@@ -72,6 +89,7 @@ def exercise(
     unavailable=False,
     evidence=None,
     parents=None,
+    workflows=None,
 ):
     requests = []
     baseline = {
@@ -106,11 +124,23 @@ def exercise(
             return httpx.Response(
                 200, json={"parents": [{"sha": sha} for sha in parents]}
             )
-        if path == f"{ROOT}/contents/{PATH}":
+        if path.startswith(f"{ROOT}/contents/"):
             ref = request.url.params["ref"]
             assert ref in {MERGE, BASE}
-            sha = "different" if changed_blob and ref == BASE else "same-blob"
-            return httpx.Response(200, json={"type": "file", "sha": sha})
+            file_path = path.removeprefix(f"{ROOT}/contents/")
+            if workflows is not None:
+                text = workflows.get((file_path, ref), workflows.get(file_path))
+                if text is None:
+                    return httpx.Response(404)
+                payload = workflow_payload(text)
+            else:
+                assert file_path == PATH
+                payload = (
+                    workflow_payload("jobs: {tests: {runs-on: windows-latest}}")
+                    if changed_blob and ref == BASE
+                    else workflow_payload()
+                )
+            return httpx.Response(200, json=payload)
         if path == f"{ROOT}/actions/runs/20/attempts/1":
             return httpx.Response(200, json=baseline)
         if path.endswith("/attempts/1/jobs") and previous is not None:
@@ -124,6 +154,8 @@ def exercise(
             value = logs[int(path.split("/")[-2])]
             if isinstance(value, int):
                 return httpx.Response(value, text="private payload")
+            if isinstance(value, list):
+                return httpx.Response(200, content=iter(value))
             return httpx.Response(200, content=value.encode())
         pytest.fail(f"Unexpected request: {path}")
 
@@ -142,9 +174,109 @@ def test_passing_exact_base_config_suggests_regression():
     (ref,) = verdict.baselines
     assert ref.relation == "passing_baseline"
     assert ref.pr_job_id == 100
-    assert ref.workflow_blob_sha == "same-blob"
+    assert ref.workflow_blob_sha == workflow_payload()["sha"]
     assert ref.sha == BASE and ref.url.endswith("/20/job/200")
     assert not any(url.path.endswith("/logs") for url in requests)
+
+
+SHARED = ".github/workflows/shared.yml"
+LEAF = ".github/workflows/leaf.yml"
+NORMAL = "jobs: {test: {steps: [{uses: actions/checkout@v7}]}}"
+
+
+def calls(*paths):
+    return "jobs:\n" + "".join(
+        f"  job-{index}:\n    uses: ./{path}\n" for index, path in enumerate(paths)
+    )
+
+
+def test_unchanged_nested_workflows_are_cached_across_jobs_and_callers():
+    evidence = pr_evidence(
+        pr_jobs=[
+            Job(metadata(job_id, "failure", name=f"test{job_id}"), "downloaded", LOG)
+            for job_id in (100, 101)
+        ]
+    )
+    verdict, requests = exercise(
+        evidence=evidence,
+        jobs=[
+            metadata(job_id + 100, "success", name=f"test{job_id}")
+            for job_id in (100, 101)
+        ],
+        workflows={PATH: calls(SHARED, LEAF), SHARED: calls(LEAF), LEAF: NORMAL},
+    )
+    assert verdict.verdict == "suspected PR regression"
+    assert len(verdict.baselines) == 2
+    reads = [url for url in requests if "/contents/" in url.path]
+    assert len(reads) == len(set(reads)) == 6
+
+
+@pytest.mark.parametrize("changed", [SHARED, LEAF])
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+def test_changed_nested_workflow_invalidates_passing_or_matching_baseline(
+    changed, outcome
+):
+    verdict, requests = exercise(
+        jobs=[metadata(200, outcome)],
+        logs={200: LOG},
+        workflows={
+            PATH: calls(SHARED),
+            SHARED: calls(LEAF),
+            LEAF: NORMAL,
+            (changed, BASE): NORMAL + "\n# Different blob",
+        },
+    )
+    assert verdict.verdict == "inconclusive"
+    assert "Local reusable workflow changed between revisions." in verdict.reasons
+    assert verdict.baselines[0].relation == "incompatible_configuration"
+    assert not any(url.path.endswith(("/jobs", "/logs")) for url in requests)
+
+
+@pytest.mark.parametrize("ref", [BASE, MERGE])
+def test_unavailable_reusable_workflow_at_either_revision_is_inconclusive(ref):
+    verdict, _ = exercise(workflows={PATH: calls(SHARED), (SHARED, ref): NORMAL})
+    assert verdict.verdict == "inconclusive"
+    assert verdict.baselines[0].relation == "incompatible_configuration"
+
+
+@pytest.mark.parametrize(
+    "text, reason",
+    [
+        ("jobs: [private-fixture", "Workflow YAML could not be parsed."),
+        ("jobs: {x: {uses: [], uses: 1}}", "Workflow YAML contains ambiguous keys."),
+        ("jobs: &x {test: *x}", "Workflow YAML aliases cannot be verified."),
+        (
+            "jobs: " + "[" * 33 + "0" + "]" * 33,
+            "Workflow YAML exceeds the nesting limit.",
+        ),
+        (
+            "jobs: {x: {uses: org/repo/.github/workflows/shared.yml@main}}",
+            "A non-local or invalid reusable workflow cannot be verified.",
+        ),
+        (
+            "jobs: {x: {uses: ./.github/workflows/../shared.yml}}",
+            "A non-local or invalid reusable workflow cannot be verified.",
+        ),
+        (calls(PATH), "Local reusable workflows contain a cycle."),
+    ],
+)
+def test_unverifiable_workflow_chain_is_inconclusive(text, reason):
+    verdict, requests = exercise(workflows={PATH: calls(SHARED), SHARED: text})
+    assert verdict.verdict == "inconclusive"
+    assert reason in verdict.reasons
+    assert all("private-fixture" not in item for item in verdict.reasons)
+    assert len([url for url in requests if "/contents/" in url.path]) == 4
+
+
+def test_workflow_traversal_stops_at_ten_files_including_caller():
+    paths = [PATH, *(f".github/workflows/call-{i}.yml" for i in range(10))]
+    workflows = {left: calls(right) for left, right in zip(paths, paths[1:])}
+    workflows[paths[-1]] = NORMAL
+    verdict, requests = exercise(workflows=workflows)
+    assert verdict.verdict == "inconclusive"
+    assert "Workflow verification exceeded the file limit." in verdict.reasons
+    assert len([url for url in requests if "/contents/" in url.path]) == 20
+    assert not any(url.path.endswith(paths[-1]) for url in requests)
 
 
 @pytest.mark.parametrize(
@@ -198,6 +330,27 @@ def test_matching_failure_preserves_fingerprint_and_excerpt():
     assert ref.relation == "matching_baseline_failure"
     assert ref.fingerprint
     assert ref.excerpt == "AssertionError: expected cart"
+
+
+def test_baseline_reasons_match_the_comparison_outcome():
+    matching, _ = exercise(jobs=[metadata(200, "failure")], logs={200: LOG})
+    assert matching.verdict == "observed pre-existing failure"
+    assert "Baseline failure fingerprint differs." not in matching.reasons
+    assert (
+        "A comparable base job reproduced the exact failure before the PR job."
+        in matching.reasons
+    )
+
+    differing, _ = exercise(jobs=[metadata(200, "failure")], logs={200: LOG + " twice"})
+    assert differing.verdict == "inconclusive"
+    assert differing.baselines[0].relation == "different_failure"
+    assert "Baseline failure fingerprint differs." in differing.reasons
+
+    unavailable, _ = exercise(jobs=[metadata(200, "failure")], logs={200: 403})
+    assert unavailable.verdict == "inconclusive"
+    assert unavailable.baselines[0].relation == "insufficient_baseline_log"
+    assert "Baseline failure fingerprint differs." not in unavailable.reasons
+    assert unavailable.reasons
 
 
 @pytest.mark.parametrize(
@@ -255,6 +408,66 @@ def test_passing_pr_rerun_is_separate_evidence_even_without_base_access():
     assert verdict.verdict == "possible flaky behavior"
     assert verdict.pr_reruns[0].relation == "passing_pr_rerun"
     assert verdict.pr_reruns[0].attempt == 2
+    assert verdict.pr_reruns[0].url.endswith("/runs/10/job/101")
+    assert verdict.pr_reruns[0].pr_job_id == 100
+
+
+@pytest.mark.parametrize(
+    "outcome", ["cancelled", "action_required", "timed_out", "startup_failure"]
+)
+def test_non_test_execution_outcome_cannot_support_flaky_verdict(outcome):
+    evidence = pr_evidence(rerun=True)
+    evidence.runs[0].attempts[0].jobs[0].metadata["conclusion"] = outcome
+    verdict, _ = exercise(evidence=evidence, unavailable=True)
+    assert verdict.verdict == "inconclusive"
+    assert not verdict.pr_reruns
+
+
+def test_infrastructure_failure_followed_by_pass_does_not_imply_flaky_test():
+    evidence = pr_evidence(rerun=True)
+    evidence.runs[0].attempts[0].jobs[
+        0
+    ].log = (
+        "FAILED tests/test_cart.py::test_checkout - ConnectionError: connection reset"
+    )
+    verdict, _ = exercise(evidence=evidence, unavailable=True)
+    assert verdict.verdict == "inconclusive"
+    assert not verdict.pr_reruns
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"head_sha": MERGE},
+        {
+            "pull_requests": [
+                {"number": 5, "head": {"sha": HEAD}, "base": {"sha": HEAD}}
+            ]
+        },
+        {"path": ".github/workflows/changed.yml"},
+        {"referenced_workflows": [{"path": PATH, "sha": MERGE}]},
+    ],
+)
+def test_unverified_rerun_revision_or_workflow_does_not_support_flaky_verdict(change):
+    evidence = pr_evidence(rerun=True)
+    later = evidence.runs[0].attempts[1]
+    later.metadata = {**later.metadata, **change}
+    verdict, _ = exercise(evidence=evidence, unavailable=True)
+    assert verdict.verdict == "inconclusive"
+    assert not verdict.pr_reruns
+
+
+def test_baseline_pass_before_matching_failure_does_not_support_flaky_verdict():
+    verdict, _ = exercise(
+        previous=[metadata(200, "success")],
+        jobs=[metadata(201, "failure")],
+        logs={201: LOG},
+    )
+    assert verdict.verdict == "observed pre-existing failure"
+    assert [(ref.attempt, ref.relation) for ref in verdict.baselines] == [
+        (1, "passing_baseline"),
+        (2, "matching_baseline_failure"),
+    ]
 
 
 def test_a_pass_does_not_override_a_missing_baseline_log_on_another_attempt():
@@ -273,15 +486,116 @@ def test_a_skipped_baseline_failure_step_cannot_support_a_pass():
     assert verdict.verdict == "inconclusive"
 
 
-def test_redacted_baseline_log_cannot_supply_a_fingerprint_or_excerpt():
+@pytest.mark.parametrize(
+    ("log", "reason"),
+    [
+        ("INFO finished", "Baseline log did not contain a classifiable failure."),
+        ("fatal: unknown", "Baseline log did not contain a classifiable failure."),
+        ("binary\0log", "Baseline log evidence is insufficient (unsupported_content)."),
+    ],
+)
+def test_unusable_baseline_log_explains_why(log, reason):
+    verdict, _ = exercise(jobs=[metadata(200, "failure")], logs={200: log})
+    assert verdict.verdict == "inconclusive"
+    assert verdict.baselines[0].relation == "insufficient_baseline_log"
+    assert verdict.reasons == [reason]
+
+
+@pytest.mark.parametrize("failure", [LOG, "fatal: unknown"])
+def test_redacted_baseline_log_cannot_supply_a_fingerprint_or_excerpt(failure):
     verdict, _ = exercise(
         jobs=[metadata(200, "failure")],
-        logs={200: LOG + " TOKEN=opaque-baseline-secret"},
+        logs={200: failure + " TOKEN=opaque-baseline-secret"},
     )
     assert verdict.verdict == "inconclusive"
+    assert verdict.reasons == [
+        "Baseline failure evidence was redacted and cannot be compared."
+    ]
     assert verdict.baselines[0].fingerprint is None
     assert verdict.baselines[0].excerpt is None
     assert "opaque-baseline-secret" not in str(verdict)
+
+
+def test_baseline_with_redacted_sibling_test_id_attributes_clean_primary():
+    baseline_log = (
+        LOG
+        + "\nFAILED tests/test_other.py::test_helper[token=opaque-baseline-secret]"
+        + " - ValueError: nope\n"
+    )
+    verdict, _ = exercise(
+        jobs=[metadata(200, "failure")],
+        logs={200: baseline_log},
+    )
+    assert verdict.verdict == "observed pre-existing failure"
+    assert verdict.baselines[0].relation == "matching_baseline_failure"
+    assert "opaque-baseline-secret" not in str(verdict)
+
+
+def test_oversized_baseline_log_falls_back_to_its_failed_step(monkeypatch):
+    monkeypatch.setattr(github, "MAX_LOG_BYTES", 100)
+    # The test server keeps the log of job 200 and that of its step 2 by number.
+    verdict, requests = exercise(
+        jobs=[metadata(200, "failure")], logs={200: "noise\n" * 20 + LOG, 2: LOG}
+    )
+    assert verdict.verdict == "observed pre-existing failure"
+    assert verdict.baselines[0].relation == "matching_baseline_failure"
+    paths = [url.path for url in requests if url.path.endswith("/logs")]
+    assert paths == [
+        f"{ROOT}/actions/jobs/200/logs",
+        f"{ROOT}/actions/jobs/200/steps/2/logs",
+    ]
+
+
+@pytest.mark.parametrize(
+    "step",
+    [403, 404, "", "x" * 101, LOG + " TOKEN=opaque-baseline-secret"],
+    ids=["forbidden", "missing", "empty", "oversized", "redacted"],
+)
+def test_unusable_baseline_step_log_stays_inconclusive(monkeypatch, step):
+    monkeypatch.setattr(github, "MAX_LOG_BYTES", 100)
+    verdict, _ = exercise(
+        jobs=[metadata(200, "failure")], logs={200: "noise\n" * 20 + LOG, 2: step}
+    )
+    assert verdict.verdict == "inconclusive"
+    assert verdict.baselines[0].relation == "insufficient_baseline_log"
+    assert "opaque-baseline-secret" not in str(verdict)
+
+
+def test_failed_baseline_step_download_is_named_in_the_reasons(monkeypatch):
+    monkeypatch.setattr(github, "MAX_LOG_BYTES", 100)
+    monkeypatch.setattr(github.time, "sleep", lambda _: None)
+    # Sent in chunks, so the size is known only once the cap is reached.
+    verdict, _ = exercise(
+        jobs=[metadata(200, "failure")], logs={200: [b"noise\n"] * 20, 2: 503}
+    )
+    assert verdict.baselines[0].relation == "insufficient_baseline_log"
+    assert any("Job 200 failed-step log" in reason for reason in verdict.reasons)
+
+
+def test_baseline_step_logs_count_toward_the_baseline_budget(monkeypatch):
+    monkeypatch.setattr(github, "MAX_LOG_BYTES", 100)
+    monkeypatch.setattr(attribution, "BASELINE_LOG_BYTES", len(LOG))
+    oversized = "noise\n" * 20
+    verdict, _ = exercise(
+        jobs=[metadata(200, "failure")],
+        previous=[metadata(201, "failure")],
+        logs={200: oversized, 201: oversized, 2: LOG},
+    )
+    assert [ref.relation for ref in verdict.baselines] == [
+        "matching_baseline_failure",
+        "insufficient_baseline_log",
+    ]
+    assert "Baseline log byte budget exhausted." in verdict.reasons
+
+
+def test_baseline_error_in_a_passing_step_does_not_hide_the_failed_step():
+    log = (
+        "##[group]Run Checkout\n##[endgroup]\n"
+        "FAILED tests/test_probe.py::test_probe - ValueError: expected by the step\n"
+        "##[group]Run tests\n##[endgroup]\n" + LOG
+    )
+    verdict, _ = exercise(jobs=[metadata(200, "failure")], logs={200: log})
+    assert verdict.verdict == "observed pre-existing failure"
 
 
 def test_passing_and_failing_matrix_jobs_do_not_imply_flaky_reruns():
@@ -337,3 +651,8 @@ def test_baseline_reader_never_exceeds_request_budget():
         with pytest.raises(GitHubError, match="request budget"):
             client.baseline_runs("org/repo", "main", BASE)
     assert count == 1
+
+
+def test_boolean_step_number_is_rejected():
+    step = {"number": True, "name": "Test", "conclusion": "failure"}
+    assert not _steps(Job({"steps": [step]}))

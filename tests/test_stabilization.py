@@ -1,3 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Mohit Nirmal and FailMatrix contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import httpx
 import pytest
 from typer.testing import CliRunner
@@ -31,7 +46,7 @@ def test_timed_pytest_summary_binds_dotted_section_and_normalizes_venv():
     assert first.primary_test_id == node
     assert first.exception_type == "AttributeError"
     assert first.stack_trace[-1].endswith("in go")
-    assert first.failed_step == "Run tests"
+    assert first.failed_step is None
     assert first.fingerprint == other.fingerprint != distinct.fingerprint
 
 
@@ -154,7 +169,54 @@ def test_large_job_uses_one_failed_step_without_reading_oversized_body(monkeypat
         result = GitHubClient(http).collect(TARGET)
     job = result.runs[0].attempts[0].jobs[0]
     assert job.log_scope == "failed_step"
-    grouping, _ = group_failures(result)
+    grouping, classifications = group_failures(result)
+    assert classifications[(10, 1, 100)].failed_step == "Tests"
+    assert grouping.revision is None and grouping.unique_failure_count == 1
+
+
+def test_chunked_overflow_job_log_falls_back_to_failed_step(monkeypatch):
+    monkeypatch.setattr("failmatrix.github.MAX_LOG_BYTES", 80)
+
+    class ChunkedOverflow(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"setup output line 1\n" * 4
+            yield b"more setup output\n"
+
+    def route(request):
+        path = request.url.path
+        if path.endswith("/runs/10"):
+            return httpx.Response(200, json=run_metadata())
+        if path.endswith("/attempts/1/jobs"):
+            return httpx.Response(
+                200,
+                json={
+                    "jobs": [
+                        {
+                            "id": 100,
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "steps": [
+                                {"number": 2, "name": "Tests", "conclusion": "failure"}
+                            ],
+                        }
+                    ]
+                },
+            )
+        if path.endswith("/steps/2/logs"):
+            assert request.headers["x-github-api-version"] == "2026-03-10"
+            return httpx.Response(
+                200, text="FAILED test_file.py::test_item - AssertionError: bad\n"
+            )
+        assert path.endswith("/jobs/100/logs")
+        return httpx.Response(200, stream=ChunkedOverflow())
+
+    with httpx.Client(transport=httpx.MockTransport(route)) as http:
+        result = GitHubClient(http).collect(TARGET)
+    job = result.runs[0].attempts[0].jobs[0]
+    assert job.log_scope == "failed_step"
+    assert job.log_status == "downloaded"
+    grouping, classifications = group_failures(result)
+    assert classifications[(10, 1, 100)].failed_step == "Tests"
     assert grouping.revision is None and grouping.unique_failure_count == 1
 
 

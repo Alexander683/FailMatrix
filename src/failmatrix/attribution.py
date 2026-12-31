@@ -1,3 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Mohit Nirmal and FailMatrix contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Conservatively compare grouped failures with exact base-revision evidence."""
 
 import re
@@ -5,7 +20,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import cache
 
-from failmatrix.classification import classify_log
 from failmatrix.github import (
     MAX_LOG_BYTES,
     Attempt,
@@ -14,11 +28,14 @@ from failmatrix.github import (
     GitHubError,
     Job,
     Run,
+    is_int,
 )
-from failmatrix.grouping import FailureGroup, Grouping
+from failmatrix.grouping import FailureGroup, Grouping, classify_job
 from failmatrix.security import REDACTED
+from failmatrix.workflows import local_workflow_calls
 
 BASELINE_LOG_BYTES = 4 * MAX_LOG_BYTES
+MAX_WORKFLOW_FILES = 10
 _SHA = re.compile(r"[0-9a-f]{40}", re.I)
 _CHECKOUT_COMMAND = re.compile(r'^\[command\].*?\bgit(?:\.exe)?["\x27]?\s+', re.I)
 _STEP_COMPATIBILITY = {
@@ -77,7 +94,7 @@ def _completed_before(baseline: Job, pr: Job) -> bool:
 def _steps(job: Job) -> list[tuple[int, str, str]]:
     steps = job.metadata.get("steps") or []
     if any(
-        not isinstance(step.get("number"), int)
+        not is_int(step.get("number"))
         or not isinstance(step.get("name"), str)
         or not isinstance(step.get("conclusion"), str)
         for step in steps
@@ -111,6 +128,24 @@ def _passed(pr: Job, other: Job) -> bool:
             _steps(pr), _steps(other), strict=True
         )
         if status in {"success", "failure", "timed_out"}
+    )
+
+
+def _executed_test_failure(job: Job, group: FailureGroup) -> bool:
+    steps = _steps(job)
+    return (
+        group.category == "test"
+        and job.metadata.get("status") == "completed"
+        and job.metadata.get("conclusion") == "failure"
+        and any(outcome == "failure" for _, _, outcome in steps)
+        and all(outcome != "timed_out" for _, _, outcome in steps)
+    )
+
+
+def _same_attempt_configuration(first: Attempt, later: Attempt) -> bool:
+    return all(
+        first.metadata.get(field) == later.metadata.get(field)
+        for field in ("head_sha", "workflow_id", "path", "referenced_workflows")
     )
 
 
@@ -216,12 +251,53 @@ def attribute_failures(
         discovery_error = str(error)
     runs = {run.metadata["id"]: run for run in evidence.runs}
     remaining = BASELINE_LOG_BYTES
+    fingerprints: dict[int, tuple[str | None, str | None, str | None]] = {}
 
     @cache
-    def blob(path: str, revision: str) -> tuple[str | None, str | None]:
+    def workflow_configuration(
+        path: str, revision: str
+    ) -> tuple[str | None, tuple[str, ...], str | None]:
         try:
-            return api.workflow_blob(repository, path, revision), None
-        except GitHubError as error:
+            file = api.workflow_file(repository, path, revision)
+            return file.sha, local_workflow_calls(file.text), None
+        except (GitHubError, ValueError) as error:
+            return None, (), str(error)
+
+    @cache
+    def verify_workflows(path: str, source: str) -> tuple[str | None, str | None]:
+        active: set[str] = set()
+        verified: dict[str, str] = {}
+
+        def visit(file_path: str) -> str:
+            if file_path in active:
+                raise ValueError("Local reusable workflows contain a cycle.")
+            if file_path in verified:
+                return verified[file_path]
+            if len(active) + len(verified) >= MAX_WORKFLOW_FILES:
+                raise ValueError("Workflow verification exceeded the file limit.")
+
+            before, _, before_error = workflow_configuration(file_path, sha)
+            after, calls, after_error = workflow_configuration(file_path, source)
+            if before is None or after is None:
+                raise ValueError(before_error or after_error or "Workflow unavailable.")
+            if before != after:
+                kind = (
+                    "Caller workflow"
+                    if file_path == path
+                    else "Local reusable workflow"
+                )
+                raise ValueError(f"{kind} changed between revisions.")
+
+            active.add(file_path)
+            for callee in calls:
+                visit(callee)
+            active.remove(file_path)
+            verified[file_path] = before
+            return before
+
+        try:
+            return visit(path), None
+        except ValueError as error:
             return None, str(error)
 
     @cache
@@ -239,38 +315,51 @@ def attribute_failures(
         except GitHubError as error:
             return [], str(error)
 
-    @cache
-    def fingerprint(job_id: int) -> tuple[str | None, str | None, str]:
+    def fingerprint(job: Job) -> tuple[str | None, str | None, str | None]:
+        job_id = job.metadata["id"]
+        if job_id not in fingerprints:
+            fingerprints[job_id] = read_fingerprint(job)
+        return fingerprints[job_id]
+
+    def read_fingerprint(job: Job) -> tuple[str | None, str | None, str | None]:
+        # The third value is a retrieval failure only. Whether a retrieved
+        # fingerprint matches is decided by the caller, which owns the
+        # comparison reason (#58).
         nonlocal remaining
         if remaining <= 0:
             return None, None, "Baseline log byte budget exhausted."
+        notes: list[str] = []
         try:
-            raw, status = api.baseline_log(
-                repository, job_id, min(remaining, MAX_LOG_BYTES)
+            raw, status, downloaded = api.baseline_log(
+                repository, job, remaining, notes
             )
         except GitHubError as error:
-            return None, None, str(error)
-        remaining -= len(raw)
-        result = classify_log(api.log_text(raw, status), status)
-        if (
-            result.evidence_status != "downloaded"
-            or result.category in {None, "unknown"}
-            or any(
-                REDACTED in value
-                for value in (
-                    result.message or "",
-                    *result.test_ids,
-                    *result.stack_trace,
-                )
+            remaining -= error.downloaded_log_bytes
+            return None, None, " ".join([str(error), *notes])
+        remaining -= downloaded
+        result = classify_job(
+            replace(job, log=api.log_text(raw, status), log_status=status)
+        )
+        if result.evidence_status != "downloaded":
+            reason = (
+                f"Baseline log evidence is insufficient ({result.evidence_status})."
+            )
+        elif any(
+            REDACTED in value
+            for value in (
+                result.message or "",
+                result.primary_test_id or "",
+                result.exception_type or "",
+                *result.stack_trace,
             )
         ):
-            return (
-                None,
-                None,
-                f"Baseline log evidence is insufficient ({result.evidence_status}).",
-            )
-        excerpt = result.message[:600] if result.message else None
-        return result.fingerprint, excerpt, "Baseline failure fingerprint differs."
+            reason = "Baseline failure evidence was redacted and cannot be compared."
+        elif result.category in {None, "unknown"}:
+            reason = "Baseline log did not contain a classifiable failure."
+        else:
+            excerpt = result.message[:600] if result.message else None
+            return result.fingerprint, excerpt, None
+        return None, None, " ".join([reason, *notes])
 
     def reference(
         run: Run,
@@ -332,7 +421,7 @@ def attribute_failures(
                 and run.metadata.get("head_sha") == head
                 and isinstance(merge, str)
                 and _SHA.fullmatch(merge)
-                and isinstance(pr.get("number"), int)
+                and is_int(pr.get("number"))
                 and _checkout_recorded(job, pr["number"], merge)
                 and verified_merge(merge, head)
             ):
@@ -349,9 +438,11 @@ def attribute_failures(
 
             for rerun in run.attempts:
                 if (
-                    rerun.number <= attempt.number
-                    or rerun.metadata.get("head_sha")
-                    != attempt.metadata.get("head_sha")
+                    not _executed_test_failure(job, group)
+                    or rerun.number <= attempt.number
+                    or not _same_attempt_configuration(attempt, rerun)
+                    or _pr_execution_sha(evidence, Run(rerun.metadata, []), sha)
+                    != source
                     or rerun.metadata.get("status") != "completed"
                 ):
                     continue
@@ -385,18 +476,16 @@ def attribute_failures(
                 reasons.add("No matching base-branch push run at the exact base SHA.")
                 all_pass = False
                 continue
-            expected, pr_error = blob(path, source)
-            baseline_blob, base_error = blob(path, sha)
-            reasons.update(error for error in (pr_error, base_error) if error)
+            baseline_blob, workflow_error = verify_workflows(path, source)
+            if workflow_error:
+                reasons.add(workflow_error)
             passed = False
             blocked = False
             first_ref = len(refs)
+            matching_test_attempts: dict[int, int] = {}
+            passing_attempts: dict[int, int] = {}
             for baseline in relevant:
-                if (
-                    not expected
-                    or expected != baseline_blob
-                    or _workflow_path(baseline) != path
-                ):
+                if not baseline_blob or _workflow_path(baseline) != path:
                     refs.append(
                         reference(baseline, None, None, "incompatible_configuration")
                     )
@@ -457,20 +546,30 @@ def attribute_failures(
                                 baseline, baseline_attempt, other, "passing_baseline"
                             )
                         )
+                        run_id = baseline.metadata["id"]
+                        passing_attempts[run_id] = max(
+                            passing_attempts.get(run_id, 0), baseline_attempt.number
+                        )
                         passed = True
                         continue
                     if other.metadata.get("conclusion") in {"failure", "timed_out"}:
-                        seen, excerpt, reason = fingerprint(other.metadata["id"])
-                        if seen == group.fingerprint:
+                        seen, excerpt, error = fingerprint(other)
+                        if seen is not None and seen == group.fingerprint:
                             matches = True
                             relation = "matching_baseline_failure"
+                            if _executed_test_failure(other, group):
+                                run_id = baseline.metadata["id"]
+                                number = baseline_attempt.number
+                                matching_test_attempts[run_id] = min(
+                                    matching_test_attempts.get(run_id, number), number
+                                )
+                        elif seen:
+                            relation = "different_failure"
+                            reasons.add("Baseline failure fingerprint differs.")
                         else:
-                            relation = (
-                                "different_failure"
-                                if seen
-                                else "insufficient_baseline_log"
-                            )
-                            reasons.add(reason)
+                            relation = "insufficient_baseline_log"
+                            if error:
+                                reasons.add(error)
                         refs.append(
                             reference(
                                 baseline,
@@ -496,16 +595,14 @@ def attribute_failures(
                         )
                         blocked = True
             all_pass &= passed and not blocked
-            relations: dict[int, set[str]] = {}
             for index in range(first_ref, len(refs)):
                 ref = refs[index]
                 refs[index] = replace(
                     ref, pr_job_id=occurrence.job_id, workflow_blob_sha=baseline_blob
                 )
-                relations.setdefault(ref.run_id, set()).add(ref.relation)
-            mixed |= any(
-                {"passing_baseline", "matching_baseline_failure"} <= observed
-                for observed in relations.values()
+            mixed |= _executed_test_failure(job, group) and any(
+                passing_attempts.get(run_id, 0) > attempt_number
+                for run_id, attempt_number in matching_test_attempts.items()
             )
 
         baselines = list(dict.fromkeys(refs))
@@ -516,7 +613,8 @@ def attribute_failures(
                 reasons.add("A later comparable attempt of the same PR run passed.")
             if mixed:
                 reasons.add(
-                    "The same baseline run passed and reproduced the failure on rerun."
+                    "A later attempt of the same baseline run passed "
+                    "after the matching test failure."
                 )
         elif matches:
             verdict = "observed pre-existing failure"

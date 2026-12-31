@@ -1,0 +1,7 @@
+2026-12-31T07:47:44Z ##[group]Run Typing Checks
+2026-12-31T07:47:44Z ##[endgroup]
+2026-12-31T07:47:44Z src/arrays.py:42: error: No overload variant of "stack" matches argument type "int"  [call-overload]
+2026-12-31T07:47:44Z src/arrays.py:42: note: Possible overload variants:
+2026-12-31T07:47:44Z src/arrays.py:78: error: Incompatible types in assignment  [assignment]
+2026-12-31T07:48:16Z src/arrays.py:42: error: No overload variant of "stack" matches argument type "int"  [call-overload]
+2026-12-31T07:48:16Z ##[error]Process completed with exit code 1.
