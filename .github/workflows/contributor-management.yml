@@ -55,13 +55,12 @@ jobs:
       contents: read
       issues: read
       pull-requests: write
-      statuses: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/heads/main
           persist-credentials: false
-      - name: Refresh contributor eligibility commit statuses
+      - name: Warn ineligible open pull requests
         run: python .github/scripts/contributor_management.py eligibility
         env:
           GH_TOKEN: ${{ github.token }}
