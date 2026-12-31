@@ -535,12 +535,28 @@ class SQLiteStore:
                 )
                 if not dry_run:
                     db.execute(f"DELETE FROM {table} WHERE {condition}", params)
-            if not dry_run and db.execute("PRAGMA user_version").fetchone()[0] >= 3:
-                db.execute(
-                    """DELETE FROM pr_revisions WHERE observed_at < ? AND NOT EXISTS
-                    (SELECT 1 FROM pr_attempts WHERE revision_id=pr_revisions.id)""",
-                    (before,),
-                )
+            if db.execute("PRAGMA user_version").fetchone()[0] >= 3:
+                if dry_run:
+                    # A deleted attempt also removes its PR links. Reuse the
+                    # attempt predicate when predicting orphaned revisions.
+                    outcomes["pr_revisions"] = int(
+                        db.execute(
+                            f"""SELECT count(*) FROM pr_revisions
+                            WHERE observed_at < ? AND NOT EXISTS
+                            (SELECT 1 FROM pr_attempts
+                             JOIN attempts ON attempts.id=pr_attempts.attempt_id
+                             WHERE revision_id=pr_revisions.id
+                             AND ({attempts}) IS NOT TRUE)""",
+                            (before, before, before),
+                        ).fetchone()[0]
+                    )
+                else:
+                    outcomes["pr_revisions"] = db.execute(
+                        """DELETE FROM pr_revisions WHERE observed_at < ?
+                        AND NOT EXISTS (SELECT 1 FROM pr_attempts
+                                        WHERE revision_id=pr_revisions.id)""",
+                        (before,),
+                    ).rowcount
         return outcomes
 
     def forget(self, repo: str) -> int:

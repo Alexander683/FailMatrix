@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from failmatrix.history.junit import parse_junit
 from failmatrix.history.models import HistoryError, _id
 from failmatrix.security import Redactor
 
@@ -79,16 +80,24 @@ def _safe_text(value: Any, limit: int, redactors: list[Redactor]) -> str:
     return value
 
 
-def read_manifest(path: Path) -> TestManifest:
+def _read_bounded(path: Path, label: str) -> bytes:
     try:
         if not path.is_file():
             raise OSError
         with path.open("rb") as stream:
             raw = stream.read(MAX_MANIFEST_BYTES + 1)
-        if len(raw) > MAX_MANIFEST_BYTES:
-            raise HistoryError("Test result manifest exceeds the byte limit.")
+    except OSError:
+        raise HistoryError(f"Could not open the local {label}.") from None
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise HistoryError(f"The {label} exceeds the byte limit.")
+    return raw
+
+
+def read_manifest(path: Path, *, junit: Path | None = None) -> TestManifest:
+    try:
+        raw = _read_bounded(path, "test result manifest")
         payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_object)
-    except (OSError, ValueError, RecursionError):
+    except (ValueError, RecursionError):
         raise HistoryError("Could not read a valid UTF-8 JSON test manifest.") from None
 
     id_keys = (
@@ -107,7 +116,7 @@ def read_manifest(path: Path) -> TestManifest:
             "head_sha",
             "context",
             "complete",
-            "results",
+            *({"results"} if junit is None else set()),
         },
     )
     if type(data["schema_version"]) is not int or data["schema_version"] != 1:
@@ -133,13 +142,20 @@ def read_manifest(path: Path) -> TestManifest:
     _safe_text(context["dependency_digest"], 64, redactors)
     if not _hex(context["dependency_digest"], 64):
         raise HistoryError("Manifest dependency digest must be a SHA-256 hex digest.")
+    observations = (
+        data["results"]
+        if junit is None
+        else parse_junit(
+            _read_bounded(junit, "JUnit XML report"), max_results=MAX_TEST_RESULTS
+        )
+    )
     if (
-        not isinstance(data["results"], list)
-        or not 0 < len(data["results"]) <= MAX_TEST_RESULTS
+        not isinstance(observations, list)
+        or not 0 < len(observations) <= MAX_TEST_RESULTS
     ):
         raise HistoryError("Manifest must have between 1 and 5000 test results.")
     results: dict[str, str] = {}
-    for result in data["results"]:
+    for result in observations:
         item = _fields(result, {"test_id", "outcome"})
         name = _safe_text(item["test_id"], 512, redactors)
         if "::" not in name or not all(name.split("::", 1)):
