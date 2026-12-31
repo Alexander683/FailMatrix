@@ -71,12 +71,13 @@ external tools. Include the commands you ran and their actual results.
 - Open one PR per issue. Put `Fixes #NUMBER` on its own line in the PR body and
   keep the issue open until the PR lands. The eligibility status explains
   missing references, missing assignments, and earlier eligible PRs.
-- The bot comments before closing an external PR with a confirmed eligibility
-  problem. For an unassigned issue, comment `/assign` on the issue and wait
-  for confirmation. If someone else holds the assignment, coordinate with
-  them or a maintainer. For a duplicate, continue in the PR linked by the bot.
-  Fix the underlying problem before reopening. Ambiguous references and
-  GitHub verification failures leave the PR open for maintainer review.
+- During warning-only enforcement, the bot posts a warning comment on an open
+  PR with a confirmed eligibility problem instead of closing it or blocking
+  merges. For an unassigned issue, comment `/assign` on the issue and wait for
+  confirmation. If someone else holds the assignment, coordinate with them or
+  a maintainer. For a duplicate, continue in the PR linked by the bot.
+  Ambiguous references and GitHub verification failures do not trigger a
+  warning comment.
 - If the change needs an exception, ask the repository owner or a maintainer
   with admin or maintain access. They can comment
   `/eligibility-exception REASON` on the PR and revoke it with
