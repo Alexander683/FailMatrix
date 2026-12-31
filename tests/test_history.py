@@ -194,6 +194,7 @@ def test_prune_preview_and_forget_preserve_undated_other_repository(tmp_path):
         "jobs": 2,
         "attempts": 1,
         "runs": 1,
+        "pr_revisions": 0,
     }
     assert len(store.query()) == 4
     assert store.prune(1767398400000, dry_run=False)["runs"] == 1
@@ -201,6 +202,75 @@ def test_prune_preview_and_forget_preserve_undated_other_repository(tmp_path):
     assert store.forget("OTHER/REPO") == 1
     assert not store.query()
     assert not select(path, "PRAGMA foreign_key_check")
+
+
+def test_prune_counts_revisions_orphaned_by_cascading_deletions(tmp_path):
+    path = tmp_path / "history.sqlite"
+    store = SQLiteStore(path)
+    store.save(REPO, [])
+    # Mixed retained and deleted attempts, including a wholly old run.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute(
+            "INSERT INTO runs(id, repository_id, github_id, created_at) "
+            "VALUES(1, 1, 10, 1), (2, 1, 11, 1)"
+        )
+        db.executemany(
+            "INSERT INTO attempts(id, run_id, number, started_at) VALUES(?, 1, ?, ?)",
+            [(1, 1, 1), (2, 2, 200), (3, 3, None), (4, 4, 1), (5, 5, 1)],
+        )
+        db.execute(
+            "INSERT INTO attempts(id, run_id, number, started_at) VALUES(6, 2, 1, 1)"
+        )
+        db.executemany(
+            """INSERT INTO jobs(attempt_id, github_id, started_at, log_status,
+                                log_scope, evidence_rank)
+               VALUES(?, ?, ?, 'not_requested', 'job', 0)""",
+            [(1, 19, 1), (4, 20, None), (5, 21, 100), (6, 22, 1)],
+        )
+        db.executemany(
+            """INSERT INTO pr_revisions(id, repository_id, number, head_sha,
+                                        base_sha, observed_at, complete)
+               VALUES(?, 1, ?, ?, ?, ?, 0)""",
+            [(n, n, SHA, SHA, 100 if n == 3 else 10) for n in range(1, 9)],
+        )
+        db.executemany(
+            """INSERT INTO pr_attempts(revision_id, attempt_id, provenance, complete)
+               VALUES(?, ?, 'github_pr_reference', 0)""",
+            [(2, 1), (4, 1), (4, 2), (5, 3), (6, 4), (7, 5), (8, 6)],
+        )
+    expected = {"jobs": 2, "attempts": 2, "runs": 1, "pr_revisions": 3}
+    before = path.read_bytes()
+    assert store.prune(100, dry_run=True) == expected
+    assert path.read_bytes() == before
+    assert store.prune(100, dry_run=False) == expected
+    assert select(path, "SELECT id FROM pr_revisions ORDER BY id") == [
+        (3,),
+        (4,),
+        (5,),
+        (6,),
+        (7,),
+    ]
+    assert not select(path, "PRAGMA foreign_key_check")
+    assert store.prune(100, dry_run=True) == {
+        "jobs": 0,
+        "attempts": 0,
+        "runs": 0,
+        "pr_revisions": 0,
+    }
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_prune_legacy_schema_omits_revision_count(tmp_path, monkeypatch, version):
+    migrations = storage._MIGRATIONS
+    monkeypatch.setattr(storage, "_MIGRATIONS", migrations[:version])
+    store = SQLiteStore(tmp_path / "history.sqlite")
+    store.initialize()
+    monkeypatch.setattr(storage, "_MIGRATIONS", migrations)
+    expected = {"jobs": 0, "attempts": 0, "runs": 0}
+    assert store.prune(100, dry_run=True) == expected
+    assert store.prune(100, dry_run=False) == expected
+    assert store.status() == version
 
 
 def test_corruption_foreign_schema_and_failed_migration(tmp_path, monkeypatch):

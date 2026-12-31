@@ -45,8 +45,10 @@ The database is local and unencrypted. Protect it and any backups as sensitive
 metadata. Use a local filesystem and keep the database outside the checkout.
 
 There is no automatic retention. Pruning previews by default and removes dated
-records only after confirmation. Undated records remain until the repository
-is forgotten. Forgetting removes the repository, including all its observations.
+records only after confirmation. On schema 3 and later, both summaries include
+`pr_revisions`: old PR revisions with no retained workflow attempts.
+Undated records remain until the repository is forgotten. Forgetting removes
+the repository, including all its observations.
 SQLite secure deletion does not erase previous copies or backups.
 
 `ingest --save-history` checks the database format, version, and required
