@@ -23,6 +23,11 @@ attempts. For a non-public repository, both ingest and import require
 `flaky --db PATH`, and `ingest --history-db PATH --save-history` with a custom
 database. `--since` is inclusive and `--until` is exclusive (UTC dates).
 
+The default `--format terminal` prints a text report. Use `--format markdown`
+for a PR comment or CI job summary, or `--format json` for structured results.
+Terminal and Markdown reports include job URLs only when they pass GitHub URL
+validation. Otherwise they show the job ID.
+
 ## Manifest v1
 
 See the [sample manifest](../examples/flaky/test-results.json). Use UTF-8 JSON,
