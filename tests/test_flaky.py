@@ -373,7 +373,7 @@ def test_flaky_omits_unsafe_urls_and_normalizes_labels(
 @pytest.mark.parametrize(
     ("options", "message"),
     [
-        (["--format", "xml"], "--format"),
+        (["--format", "xml"], "Use terminal, markdown, or json."),
         (
             ["--since", "2026-01-03", "--until", "2026-01-02"],
             "--until must follow --since",
