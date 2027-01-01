@@ -373,6 +373,34 @@ def test_custom_container_wrapper_preserves_lint_failure():
     assert result.fingerprint == classify_log("Lint failed!", "downloaded").fingerprint
 
 
+@pytest.mark.parametrize(
+    "message", ["expected permission denied", "expected request timed out"]
+)
+def test_pytest_assertion_message_does_not_change_failure_category(message):
+    result = classify_log(
+        f"FAILED tests/test_auth.py::test_reject - AssertionError: {message}",
+        "downloaded",
+    )
+    assert result.category == "test"
+    assert result.primary_test_id == "tests/test_auth.py::test_reject"
+    assert result.exception_type == "AssertionError"
+    assert (
+        classify_log("PermissionError: permission denied", "downloaded").category
+        == "permission"
+    )
+
+
+@pytest.mark.parametrize(
+    "notice", ["##[notice]", "::notice::", "::notice file=out.py::"]
+)
+def test_actions_notices_are_not_failure_evidence(notice):
+    line = f"{notice}Connection refused in the negative-path test"
+    assert classify_log(line, "downloaded").category is None
+    result = classify_log(f"{line}\n::error::Connection refused", "downloaded")
+    assert result.category == "network"
+    assert result.message == "Connection refused"
+
+
 def test_custom_container_error_is_a_fallback():
     wrapper = f"##[error]{CONTAINER_ERROR}"
     result = classify_log(wrapper, "downloaded")
