@@ -102,6 +102,7 @@ class Attempt:
     number: int
     metadata: dict[str, Any]
     jobs: list[Job]
+    inventory_complete: bool = True
 
 
 @dataclass
@@ -516,14 +517,18 @@ class GitHubClient:
             {"branch": branch, "head_sha": sha, "event": "push", "per_page": 10}
         )
         runs = {}
+        received = 0
+        total = 0
         for _ in range(3):
             payload, next_url = self._page(url)
-            total = payload.get("total_count", 0)
+            total = payload.get("total_count", total)
             if not is_int(total):
                 raise GitHubError("GitHub returned an invalid baseline run count.")
             if total > 30:
                 break
-            for item in self._items(payload, "workflow_runs"):
+            items = self._items(payload, "workflow_runs")
+            received += len(items)
+            for item in items:
                 if (
                     item.get("head_sha") == sha
                     and item.get("head_branch") == branch
@@ -531,6 +536,8 @@ class GitHubClient:
                 ):
                     runs[item["id"]] = Run(item, [])
             if next_url is None:
+                if received < total:
+                    raise GitHubError("Baseline run listing was incomplete.")
                 return list(runs.values())
             url = next_url
         raise GitHubError("Baseline run listing exceeded thirty runs.")
@@ -608,15 +615,24 @@ class GitHubClient:
         self, path: str, key: str, notes: list[str], **params: str
     ) -> Iterator[dict[str, Any]]:
         url = API.join(path).copy_merge_params({"per_page": 100, **params})
+        received = 0
+        total = 0
         for _ in range(MAX_PAGES):
             payload, next_url = self._page(url)
-            yield from self._items(payload, key)
+            items = self._items(payload, key)
+            received += len(items)
+            yield from items
+            total = payload.get("total_count", total)
+            if not is_int(total):
+                raise GitHubError("GitHub returned an invalid evidence count.")
             if next_url is None:
-                total = payload.get("total_count", 0)
-                if not is_int(total):
-                    raise GitHubError("GitHub returned an invalid evidence count.")
                 if total >= 1000:
                     notes.append(f"GitHub may have capped the {key} listing.")
+                elif received < total:
+                    notes.append(
+                        f"GitHub {key} listing is incomplete: received {received} "
+                        f"of {total} reported rows."
+                    )
                 return
             url = next_url
         notes.append(f"Stopped listing {key} after {MAX_PAGES} pages.")
@@ -685,7 +701,10 @@ class GitHubClient:
             f"{path}/logs", job_limit, prefer_step=len(failed_steps) == 1
         )
         downloaded = len(raw)
-        if status in {"use_failed_step", "truncated"} and len(failed_steps) == 1:
+        if (
+            status in {"use_failed_step", "truncated", "interrupted"}
+            and len(failed_steps) == 1
+        ):
             step_limit = min(MAX_LOG_BYTES, remaining - downloaded)
             if step_limit <= 0:
                 return raw, status, downloaded
@@ -796,9 +815,12 @@ class GitHubClient:
                     return evidence
                 path = f"{run_path}/attempts/{number}"
                 jobs: list[dict[str, Any]] = []
+                before = len(evidence.notes)
+                inventory_complete = False
                 try:
                     attempt_metadata = metadata if number == latest else self._get(path)
                     jobs.extend(self._list(f"{path}/jobs", "jobs", evidence.notes))
+                    inventory_complete = len(evidence.notes) == before
                 except GitHubError as error:
                     if not error.partial and error.status not in {403, 404, 410}:
                         raise
@@ -810,7 +832,7 @@ class GitHubClient:
                         if stopped:
                             return evidence
                         continue
-                attempt = Attempt(number, attempt_metadata, [])
+                attempt = Attempt(number, attempt_metadata, [], inventory_complete)
                 run.attempts.append(attempt)
                 if (
                     not jobs
