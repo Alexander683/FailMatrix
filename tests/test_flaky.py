@@ -106,6 +106,8 @@ def evaluate(store, **filters):
 
 @pytest.mark.parametrize("name", ["GH_TOKEN", "GITHUB_TOKEN"])
 def test_manifest_ignores_blank_tokens(tmp_path, monkeypatch, name):
+    other = "GITHUB_TOKEN" if name == "GH_TOKEN" else "GH_TOKEN"
+    monkeypatch.delenv(other, raising=False)
     monkeypatch.setenv(name, " ")
     data = payload(attempt(1, "success"), "passed", test="test_api.py::test_case[a b]")
     manifest(tmp_path, data)
@@ -113,6 +115,8 @@ def test_manifest_ignores_blank_tokens(tmp_path, monkeypatch, name):
 
 @pytest.mark.parametrize("name", ["GH_TOKEN", "GITHUB_TOKEN"])
 def test_manifest_rejects_trimmed_token(tmp_path, monkeypatch, name):
+    other = "GITHUB_TOKEN" if name == "GH_TOKEN" else "GH_TOKEN"
+    monkeypatch.delenv(other, raising=False)
     monkeypatch.setenv(name, "  fixture-value\n")
     data = payload(attempt(1, "success"), "passed")
     data["context"]["selector"] = "pytest -k fixture-value"
