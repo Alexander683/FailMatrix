@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.2.0 (Unreleased)
+## 0.2.0 (2027-01-01)
+
+[PyPI release](https://pypi.org/project/failmatrix/0.2.0/)
 
 ### Added
 
