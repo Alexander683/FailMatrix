@@ -7,11 +7,9 @@
   <a href="https://pypi.org/project/failmatrix/"><img src="https://img.shields.io/pypi/pyversions/failmatrix?color=4F46E5&amp;label=Python&amp;style=flat-square" alt="Python versions" /></a>
   <a href="https://github.com/Mohit-25-tech/FailMatrix/actions/workflows/ci.yml"><img src="https://github.com/Mohit-25-tech/FailMatrix/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
   <a href="https://github.com/Mohit-25-tech/FailMatrix/actions/workflows/codeql.yml"><img src="https://github.com/Mohit-25-tech/FailMatrix/actions/workflows/codeql.yml/badge.svg" alt="CodeQL status" /></a>
-  <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/coverage-95.7%25-2ea043?style=flat-square" alt="Test coverage: 95.7%" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Mohit-25-tech/FailMatrix?color=7C3AED&amp;label=License&amp;style=flat-square" alt="Apache 2.0 License" /></a>
-  <a href="https://pypistats.org/packages/failmatrix"><img src="https://img.shields.io/pypi/dm/failmatrix?color=8B5CF6&amp;label=Monthly%20Downloads&amp;style=flat-square" alt="Monthly downloads excluding mirrors" /></a>
+  <a href="https://pypistats.org/packages/failmatrix"><img src="https://img.shields.io/pypi/dm/failmatrix?color=8B5CF6&amp;label=PyPI%20Downloads%20(last%20month)&amp;style=flat-square" alt="PyPI download count for the last month" /></a>
   <a href="https://github.com/Mohit-25-tech/FailMatrix/graphs/contributors"><img src="https://img.shields.io/github/contributors/Mohit-25-tech/FailMatrix?color=A855F7&amp;label=Contributors&amp;style=flat-square" alt="GitHub contributors" /></a>
-  <a href="https://github.com/Priyanshu-byte-coder/contributor-magnet"><img src="https://img.shields.io/badge/contributor%20magnet-92%2F100-2ea043?style=flat-square" alt="Contributor Magnet score: 92/100" /></a>
 </p>
 
 <p align="center">
@@ -411,7 +409,7 @@ The workflow reports remained incomplete.
 | --- | --- |
 | **Published (`v0.1.2`)** | Foundation, read-only ingestion, classification, fingerprinting, grouping, base-branch attribution with local reusable workflow verification, Terminal/Markdown/JSON reports, redaction, GitHub Action, chunked-log EOF & step fallback, memory reductions |
 | **Merged on `main` (unreleased)** | Local SQLite failure history (#102, #115, #116, #118, #139), JUnit XML import (#146), flaky-test detection (#123, #144), cross-PR failure comparison (#124, #143), multi-failure `additional_diagnoses` (#98, #117), `--omit-logs` compact JSON (#103), fast-path CPU optimizations (#69), expanded token redaction (#94, #96, #142), runner/Sphinx/HTTP/runtime classification (#97, #152), Bazel validation (#46, #122), baseline step-log parity & reasons (#95, #119), preflight step fallback (#121), budget early-stop (#147), boolean metadata validation (#84) |
-| **Planned / Open** | [`pytest --tb=line` support (#104)](https://github.com/Mohit-25-tech/FailMatrix/issues/104), [Rust & ESLint classification (#109)](https://github.com/Mohit-25-tech/FailMatrix/issues/109), [sticky completeness & step validation (#132)](https://github.com/Mohit-25-tech/FailMatrix/issues/132), [`compare --state` option (#136)](https://github.com/Mohit-25-tech/FailMatrix/issues/136), [pytest parameter IDs with spaces (#55)](https://github.com/Mohit-25-tech/FailMatrix/issues/55), [`history/cli.py` test coverage (#111)](https://github.com/Mohit-25-tech/FailMatrix/issues/111) |
+| **Planned / Open** | [`pytest --tb=line` support (#104)](https://github.com/Mohit-25-tech/FailMatrix/issues/104), [Rust & ESLint classification (#109)](https://github.com/Mohit-25-tech/FailMatrix/issues/109), [`compare --state` option (#136)](https://github.com/Mohit-25-tech/FailMatrix/issues/136), [`history/cli.py` test coverage (#111)](https://github.com/Mohit-25-tech/FailMatrix/issues/111) |
 
 See [`docs/ROADMAP.md`](docs/ROADMAP.md) for MVP scope and phase boundaries.
 
@@ -428,7 +426,8 @@ uv run --locked coverage run -m pytest
 uv run --locked coverage report
 ```
 
-- **Good first issues:** [Browse `good first issue`](https://github.com/Mohit-25-tech/FailMatrix/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22) — e.g. [sanitize ANSI escapes in flaky test IDs (#157)](https://github.com/Mohit-25-tech/FailMatrix/issues/157) and [document `--junit` and `history status` (#159)](https://github.com/Mohit-25-tech/FailMatrix/issues/159).
+- **Good first issues:** [Browse `good first issue`](https://github.com/Mohit-25-tech/FailMatrix/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22).
+- **WOCS:** See the [assignment and PR guidelines](CONTRIBUTING.md#claim-an-issue-and-open-a-pr) for contributor interest, deadlines, and difficulty labels.
 - **Help wanted:** [Browse `help wanted`](https://github.com/Mohit-25-tech/FailMatrix/issues?q=is%3Aopen+is%3Aissue+label%3A%22help+wanted%22).
 - **Feedback & discussion:** [Early user discussion (#24)](https://github.com/Mohit-25-tech/FailMatrix/discussions/24).
 - **Guides & governance:** [`HISTORY_STORAGE.md`](docs/HISTORY_STORAGE.md) · [`JUNIT.md`](docs/JUNIT.md) · [`FLAKY.md`](docs/FLAKY.md) · [`COMPARISON.md`](docs/COMPARISON.md) · [`CASE_STUDIES.md`](docs/CASE_STUDIES.md) · [`GOVERNANCE.md`](GOVERNANCE.md).
