@@ -29,6 +29,11 @@ BOT = "github-actions[bot]"
 ELIGIBLE_LABELS = {"good first issue", "help wanted"}
 BLOCKED_LABELS = {"duplicate", "invalid", "wontfix", "question", "blocked"}
 _LOGIN = re.compile(r"[A-Za-z0-9-]{1,39}")
+_INTEREST = re.compile(
+    r"^### Contributor interest\s*\n\s*"
+    r"- \[[xX]\] I would like to work on this issue\.\s*\Z",
+    re.MULTILINE,
+)
 _REQUEST = re.compile(
     r"(?:(?:please |(?:can|could|would) you )?assign "
     r"(?:me(?: this issue)?|(?:this(?: issue)?|it)(?: to me)?)|"
@@ -161,6 +166,46 @@ def assignment_changed(api: GitHub, number: int, login: str, since: str) -> bool
     )
 
 
+def interested_author(issue: dict[str, Any]) -> str | None:
+    if (
+        not eligible(issue)
+        or issue.get("locked")
+        or issue["assignees"]
+        or not _INTEREST.search(issue.get("body") or "")
+    ):
+        return None
+    return human(issue["user"])
+
+
+def assign_issue_author(api: GitHub, number: int) -> None:
+    path = f"issues/{number}"
+    issue = api.request(path)
+    author = interested_author(issue)
+    if not author:
+        return
+    login = author.casefold()
+    marker = "<!-- failmatrix:issue-author-assignment -->"
+    if bot_marker(api.comments(number), marker) or assignment_changed(
+        api, number, login, issue["created_at"]
+    ):
+        return
+    active = api.request(
+        f"issues?state=open&assignee={author}&per_page=100", paginate=True
+    )
+    if (
+        sum(item["state"] == "open" and "pull_request" not in item for item in active)
+        >= 3
+    ):
+        return
+    # Bot runs are serialized. Refresh the issue in case a maintainer edited it.
+    latest = api.request(path)
+    if interested_author(latest) != author:
+        return
+    updated = api.request(f"{path}/assignees", "POST", {"assignees": [author]})
+    if assignees(updated) == {login}:
+        api.comment(number, f"@{author}, issue #{number} is assigned to you.", marker)
+
+
 def assignment(api: GitHub, number: int, comment: dict[str, Any]) -> bool:
     author = human(comment["user"])
     command = comment["body"].strip().casefold()
@@ -178,31 +223,7 @@ def assignment(api: GitHub, number: int, comment: dict[str, Any]) -> bool:
     current = assignees(issue)
     if "pull_request" in issue or issue.get("locked"):
         return False
-    if command == "/assign":
-        if current == {author.casefold()}:
-            response = "You already have this assignment."
-        elif not eligible(issue):
-            response = (
-                "Choose an open issue labeled `good first issue` or `help wanted`."
-            )
-        elif current:
-            response = (
-                "This issue is already assigned. Choose another unassigned issue."
-            )
-        elif assignment_changed(api, number, author.casefold(), comment["created_at"]):
-            response = (
-                "Your assignment changed after this comment. Post a fresh command."
-            )
-        else:
-            updated = api.request(
-                f"issues/{number}/assignees", "POST", {"assignees": [author]}
-            )
-            response = (
-                f"Assigned to you. Put `Fixes #{number}` in your PR."
-                if author.casefold() in assignees(updated)
-                else "GitHub could not assign you. Ask a maintainer to help."
-            )
-    elif command == "/unassign":
+    if command == "/unassign":
         if author.casefold() not in current:
             response = "You can only release your own assignment."
         elif assignment_changed(api, number, author.casefold(), comment["created_at"]):
@@ -219,11 +240,13 @@ def assignment(api: GitHub, number: int, comment: dict[str, Any]) -> bool:
                 else "Could not release the assignment. Ask a maintainer to help."
             )
     else:
-        hint = f"<!-- failmatrix:assignment-hint:{author.casefold()} -->"
+        hint = f"<!-- failmatrix:assignment-interest-hint:{author.casefold()} -->"
         if bot_marker(comments, hint):
             return False
         response = (
-            f"Use `/assign` in its own comment to claim an eligible issue.\n\n{hint}"
+            "The `/assign` command is retired. Select Contributor interest when "
+            "filing a bug or feature request, or ask a maintainer to assign you."
+            f"\n\n{hint}"
         )
 
     api.comment(number, response, marker)
@@ -369,7 +392,7 @@ def evaluate(api: GitHub, pulls: list[dict[str, Any]]) -> dict[int, Decision]:
                 warning = None
                 if not current:
                     warning = (
-                        f"Thanks for contributing! Please comment `/assign` on issue "
+                        "Ask a maintainer to assign you to issue "
                         f"{issue_link} and wait until you are assigned before "
                         "proceeding with this pull request."
                     )
@@ -386,7 +409,7 @@ def evaluate(api: GitHub, pulls: list[dict[str, Any]]) -> dict[int, Decision]:
                     )
                 outcomes[number] = Decision(
                     False,
-                    f"Ask to be assigned to #{ref} or comment /assign there.",
+                    f"Ask a maintainer to assign you to #{ref}.",
                     warning if unambiguous else None,
                 )
             elif ref in claimed:
@@ -554,7 +577,14 @@ def run(
     api: GitHub, mode: str, event_name: str, event: dict[str, Any], now: datetime
 ) -> None:
     if mode == "issues":
-        if event_name == "issue_comment":
+        if event_name == "issues":
+            action = event["action"]
+            if action == "opened" or (
+                action == "labeled"
+                and event["label"]["name"].casefold() in ELIGIBLE_LABELS
+            ):
+                assign_issue_author(api, event["issue"]["number"])
+        elif event_name == "issue_comment":
             item = event["issue"]
             if event["action"] == "created" and "pull_request" not in item:
                 assignment(api, item["number"], event["comment"])
@@ -589,7 +619,7 @@ def run(
                 for body in (comment["body"], old)
             ):
                 return
-        elif comment["body"].strip().casefold() not in {"/assign", "/unassign"}:
+        elif comment["body"].strip().casefold() != "/unassign":
             return
     pulls = [pr for pr in open_pulls(api) if pr["base"]["ref"] == "main"]
     outcomes = evaluate(api, pulls)

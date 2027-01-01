@@ -4,7 +4,7 @@ on:
   issue_comment:
     types: [created, edited, deleted]
   issues:
-    types: [assigned, unassigned, closed, reopened]
+    types: [opened, labeled, assigned, unassigned, closed, reopened]
   pull_request_target:
     branches: [main]
     types: [opened, reopened, synchronize, edited, closed, ready_for_review]
@@ -25,6 +25,9 @@ jobs:
     if: >-
       github.repository == 'Mohit-25-tech/FailMatrix' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'issues' && (github.event.action == 'opened' ||
+        (github.event.action == 'labeled' &&
+         contains(fromJSON('["good first issue", "help wanted"]'), github.event.label.name)))) ||
        (github.event_name == 'issue_comment' && github.event.action == 'created' &&
         !github.event.issue.pull_request && github.event.comment.user.type == 'User'))
     runs-on: ubuntu-latest
