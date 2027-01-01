@@ -49,6 +49,10 @@ def compare(
     save_history: Annotated[
         bool, typer.Option(help="Save verified comparison metadata.")
     ] = False,
+    require_save: Annotated[
+        bool,
+        typer.Option(help="Exit with status 1 if a requested history write fails."),
+    ] = False,
     allow_private_history: Annotated[
         bool, typer.Option(help="Allow non-public evidence.")
     ] = False,
@@ -70,6 +74,8 @@ def compare(
         raise typer.BadParameter("Select two to ten distinct positive PR numbers.")
     if limit is not None and not discover:
         raise typer.BadParameter("--limit requires --discover.")
+    if require_save and not save_history:
+        raise typer.BadParameter("--require-save requires --save-history.")
     if offline and (save_history or anonymous):
         raise typer.BadParameter(
             "--offline opens history read-only and uses no credentials."
@@ -78,17 +84,22 @@ def compare(
         raise typer.BadParameter(
             "Use terminal, markdown, or json.", param_hint="--format"
         )
-    start = _date(since) if since is not None else None
-    end = _date(until) if until is not None else None
+    start = _date(since, "--since") if since is not None else None
+    end = _date(until, "--until") if until is not None else None
     if start is not None and end is not None and start >= end:
         raise typer.BadParameter("--until must follow --since.")
-    redactor = Redactor()
-    store = SQLiteStore(db)
-    notes: list[str] = []
     try:
         target = parse_target(f"https://github.com/{repo}/pull/1")
         if target.repository != repo:
-            raise GitHubError("Use a GitHub repository in OWNER/REPO form.")
+            raise GitHubError("Invalid repository.")
+    except GitHubError:
+        typer.echo("Error: Use --repo OWNER/REPO.", err=True)
+        raise typer.Exit(1) from None
+    redactor = Redactor()
+    store = SQLiteStore(db)
+    notes: list[str] = []
+    save_errors: list[str] = []
+    try:
         if offline:
             repository = store.comparison_repository(repo, allow_private_history)
             if repository is None:
@@ -127,7 +138,13 @@ def compare(
                     except GitHubError as error:
                         notes.append(f"PR discovery: {error}")
                 revisions, rows, collection_notes = collect(
-                    api, repository, selected, store, redactor, save=save_history
+                    api,
+                    repository,
+                    selected,
+                    store,
+                    redactor,
+                    save=save_history,
+                    save_errors=save_errors,
                 )
                 notes.extend(collection_notes)
     except (GitHubError, HistoryError) as error:
@@ -152,3 +169,7 @@ def compare(
         if format == "json"
         else render(report, markdown=format == "markdown")
     )
+    for message in save_errors:
+        typer.echo(redactor.text(message), err=True)
+    if require_save and save_errors:
+        raise typer.Exit(1)
