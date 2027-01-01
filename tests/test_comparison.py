@@ -31,7 +31,7 @@ from failmatrix.comparison import Observation, Revision, compare
 from failmatrix.comparison_collection import collect
 from failmatrix.github import GitHubClient
 from failmatrix.history import storage
-from failmatrix.history.models import Repository
+from failmatrix.history.models import HistoryError, Repository
 from failmatrix.security import Redactor
 
 REPO = Repository(12, "octo/shop", "public")
@@ -504,6 +504,51 @@ def test_corrupt_cache_does_not_discard_online_reports(tmp_path):
     assert store.path.read_bytes() == b"invalid"
 
 
+@pytest.mark.parametrize("fail_count", [0, 1, 2])
+@pytest.mark.parametrize("strict", [False, True])
+def test_compare_reports_save_failures_without_corrupting_json(
+    tmp_path, monkeypatch, fail_count, strict
+):
+    transport, _ = mock_github()
+    client = httpx.Client
+    monkeypatch.setattr(
+        comparison_cli.httpx, "Client", lambda **_: client(transport=transport)
+    )
+    monkeypatch.setattr(comparison_cli, "github_token", lambda: TOKEN)
+    calls = []
+
+    def save(self, repo, attempts, *, comparison):
+        calls.append(comparison[0].number)
+        if len(calls) <= fail_count:
+            raise HistoryError(f"History database is busy. Retry shortly. {TOKEN}")
+
+    monkeypatch.setattr(storage.SQLiteStore, "save", save)
+    options = [
+        "compare",
+        "--repo",
+        REPO.slug,
+        "--db",
+        str(tmp_path / "history.sqlite"),
+        "--pr",
+        "1",
+        "--pr",
+        "2",
+        "--format",
+        "json",
+        "--save-history",
+    ]
+    if strict:
+        options.append("--require-save")
+    result = CliRunner().invoke(app, options)
+    assert calls == [1, 2]
+    assert result.exit_code == int(strict and fail_count > 0)
+    report = json.loads(result.stdout)
+    assert report["schema_version"] == 1 and report["findings"]
+    assert sum("History save failed" in note for note in report["notes"]) == fail_count
+    assert result.stderr.count("History save failed") == fail_count
+    assert TOKEN not in result.output
+
+
 def test_empty_discovery_and_old_offline_database(tmp_path, monkeypatch):
     transport, _ = mock_github(denied="/pulls")
     client = httpx.Client
@@ -579,6 +624,7 @@ def test_private_consent_and_cli_validation(tmp_path, monkeypatch):
         ["--limit", "3"],
         ["--format", "html"],
         ["--offline", "--save-history"],
+        ["--require-save"],
         ["--since", "2027-01-01", "--until", "2026-01-01"],
     ):
         assert runner.invoke(app, [*args, *extra]).exit_code == 2
@@ -586,6 +632,7 @@ def test_private_consent_and_cli_validation(tmp_path, monkeypatch):
         app, ["compare", "--repo", "example/x?token=no", "--discover"]
     )
     assert invalid.exit_code == 1 and "token=no" not in invalid.output
+    assert not invalid.stdout and "--repo OWNER/REPO" in invalid.stderr
 
 
 def test_workflow_callee_cycle_and_external_reference():

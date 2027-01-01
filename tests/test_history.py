@@ -21,6 +21,7 @@ from contextlib import closing
 from dataclasses import replace
 
 import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 
 from failmatrix import cli
@@ -392,6 +393,37 @@ def test_cli_missing_history_reports_initialization_hint(tmp_path, args):
         "History: Run history init or ingest --save-history first.\n"
     )
     assert not path.exists()
+
+
+def test_history_status_detects_missing_tables_without_writing(tmp_path):
+    path = tmp_path / "history.sqlite"
+    runner = CliRunner()
+    command = ["history", "--db", str(path), "status"]
+    missing = runner.invoke(cli.app, command)
+    assert missing.exit_code == 0 and "not initialized" in missing.stdout
+    assert not path.exists()
+
+    SQLiteStore(path).initialize()
+    valid = runner.invoke(cli.app, command)
+    assert valid.exit_code == 0 and valid.stdout == "History schema 3.\n"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("DROP TABLE occurrences")
+    before = path.read_bytes()
+    damaged = runner.invoke(cli.app, command)
+    assert damaged.exit_code == 1 and not damaged.stdout
+    assert "missing required tables" in damaged.stderr
+    assert "Restore a backup" in damaged.stderr
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "command", ["init", "status", "import-test-results", "prune", "forget"]
+)
+def test_history_subcommand_help_shows_parent_option_order(command):
+    result = CliRunner().invoke(cli.app, ["history", command, "--help"])
+    assert result.exit_code == 0
+    help_text = Text.from_ansi(result.stdout).plain
+    assert "history --db PATH status" in " ".join(help_text.split())
 
 
 def test_cli_routes_filters_and_subcommands_without_implicit_storage(

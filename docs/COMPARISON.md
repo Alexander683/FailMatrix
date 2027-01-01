@@ -52,6 +52,10 @@ Use `--db PATH` for a custom database. Offline comparison opens the
 database read-only and makes no GitHub requests. Existing history and
 flaky commands keep their behavior.
 
+If a history write fails, the report remains on stdout and the error is
+also written to stderr. Add `--require-save` with `--save-history` to exit
+with status 1 when any history write fails, including a partial save.
+
 Use `--allow-private-history` to include a private or internal repository.
 Offline visibility reflects the last saved metadata. Reports can contain
 repository and job identifiers. Keep the local database and output secure.

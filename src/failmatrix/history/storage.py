@@ -157,11 +157,27 @@ class SQLiteStore:
         with self._connection(write=True, initialize=True):
             pass
 
-    def status(self) -> int | None:
+    def status(self, *, verify_tables: bool = False) -> int | None:
         if not self.path.exists():
             return None
         with self._connection() as db:
-            return int(db.execute("PRAGMA user_version").fetchone()[0])
+            version = int(db.execute("PRAGMA user_version").fetchone()[0])
+            if verify_tables:
+                self._verify_tables(db, version)
+            return version
+
+    @staticmethod
+    def _verify_tables(db: sqlite3.Connection, version: int) -> None:
+        tables = {
+            row[0]
+            for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        required = set().union(*_HISTORY_TABLES[:version])
+        if not required.issubset(tables):
+            raise HistoryError(
+                "History database is missing required tables. Restore a backup "
+                "or choose a different database."
+            )
 
     def preflight(self) -> None:
         """Validate history for a later save without creating or migrating it."""
@@ -176,15 +192,7 @@ class SQLiteStore:
             version = int(db.execute("PRAGMA user_version").fetchone()[0])
             if version == 0:
                 return
-            tables = {
-                row[0]
-                for row in db.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                )
-            }
-            required = set().union(*_HISTORY_TABLES[:version])
-            if not required.issubset(tables):
-                raise HistoryError("History database is missing required tables.")
+            self._verify_tables(db, version)
 
     def save(
         self,

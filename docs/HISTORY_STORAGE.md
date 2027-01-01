@@ -15,7 +15,9 @@ failmatrix history forget OWNER/REPO --confirm
 ```
 
 `failmatrix history status` reports the current schema version or says that
-history is not initialized. It does not create a database.
+history is not initialized. It checks required tables and reports missing
+ones without modifying the database. If tables are missing, restore a backup
+or use a different database.
 
 The default database is `failmatrix/history.sqlite3` under Windows
 `LOCALAPPDATA`, macOS Application Support, or Linux `XDG_DATA_HOME`
