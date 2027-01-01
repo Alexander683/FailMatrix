@@ -394,6 +394,51 @@ def test_bare_pytest_error_summaries_stay_ungrouped():
     ) == [[3]]
 
 
+def test_cargo_panics_group_by_test_and_site():
+    log = (
+        "---- tests::parse_empty stdout ----\n"
+        "thread 'tests::parse_empty' panicked at src/lib.rs:42:9:\n"
+        "assertion `left == right` failed\n"
+    )
+    run = workflow(
+        100,
+        [
+            failed_job(1, log),
+            failed_job(2, log.replace("42:9", "49:2")),
+            failed_job(3, log.replace("src/lib.rs", "src/other.rs")),
+        ],
+    )
+    report, _ = group_failures(evidence(run))
+    assert report.unique_failure_count == 2
+    assert sorted(group.occurrence_count for group in report.groups) == [1, 2]
+
+
+def test_eslint_groups_only_diagnostics_with_file_context():
+    row = "  10:5  error  'foo' is not defined  no-undef\n"
+    run = workflow(
+        100,
+        [
+            failed_job(1, "src/file.js\n" + row),
+            failed_job(2, "src/file.js\n" + row.replace("10:5", "20:6")),
+            failed_job(3, row),
+        ],
+    )
+    report, _ = group_failures(evidence(run))
+    assert report.unique_failure_count == 1
+    assert report.groups[0].occurrence_count == 2
+    assert report.ungrouped_occurrence_count == 1
+
+
+def test_eslint_informational_path_does_not_support_grouping():
+    row = "  10:5  error  bad value  @next/next/no-img-element"
+    log = "Checking src/foo.js\n" + row
+    prose = "Checking src/foo.js:10:5: error bad value  @next/next/no-img-element"
+    run = workflow(100, [failed_job(1, log), failed_job(2, log), failed_job(3, prose)])
+    report, _ = group_failures(evidence(run))
+    assert report.unique_failure_count == 0
+    assert report.ungrouped_occurrence_count == 3
+
+
 def test_grouping_distinguishes_parameters_with_spaces_and_delimiters():
     first = "tests/test_cli.py::test_arg[a - b]"
     second = "tests/test_cli.py::test_arg[a b]"
@@ -406,3 +451,51 @@ def test_grouping_distinguishes_parameters_with_spaces_and_delimiters():
     assert {
         group.occurrences[0].test_id: group.occurrence_count for group in report.groups
     } == {first: 2, second: 1}
+
+
+def test_eslint_scoped_parsing_errors_group_by_file_and_diagnostic():
+    row = "packages/@scope/src/file.ts\n  1:1  error  Parsing error: Unexpected token\n"
+    jobs = [
+        failed_job(1, row),
+        failed_job(2, row.replace("1:1", "20:5")),
+        failed_job(3, row.replace("@scope", "@other")),
+        failed_job(4, row.split("\n", 1)[1]),
+    ]
+    report, _ = group_failures(evidence(workflow(100, jobs)))
+    assert report.unique_failure_count == 2
+    assert sorted(g.occurrence_count for g in report.groups) == [1, 2]
+    assert report.ungrouped_occurrence_count == 1
+
+
+def test_distinct_cargo_panic_payloads_do_not_group():
+    prefix = (
+        "---- tests::panic stdout ----\n"
+        "thread 'tests::panic' panicked at src/lib.rs:2:3:\n"
+    )
+    logs = [
+        prefix + "explicit panic",
+        prefix.replace("2:3", "20:5") + "explicit panic",
+        prefix + "called `Option::unwrap()` on a `None` value",
+    ]
+    jobs = [failed_job(i, log) for i, log in enumerate(logs, 1)]
+    report, _ = group_failures(evidence(workflow(100, jobs)))
+    assert report.unique_failure_count == 2
+    assert sorted(g.occurrence_count for g in report.groups) == [1, 2]
+    assert report.ungrouped_occurrence_count == 0
+
+
+def test_cargo_doctests_group_by_full_header_and_panic_site():
+    log = (
+        "---- src/lib.rs - add (line 17) stdout ----\n"
+        "thread 'main' panicked at src/lib.rs:5:6:\n"
+        "explicit panic"
+    )
+    jobs = [
+        failed_job(1, log),
+        failed_job(2, log.replace("5:6", "10:6")),
+        failed_job(3, log.replace("line 17", "line 27")),
+    ]
+    report, _ = group_failures(evidence(workflow(100, jobs)))
+    assert report.unique_failure_count == 2
+    assert sorted(g.occurrence_count for g in report.groups) == [1, 2]
+    assert report.ungrouped_occurrence_count == 0

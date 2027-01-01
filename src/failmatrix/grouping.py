@@ -20,7 +20,12 @@ import json
 import re
 from dataclasses import dataclass, field
 
-from failmatrix.classification import Classification, classify_log, failure_frame
+from failmatrix.classification import (
+    Classification,
+    classify_log,
+    failure_frame,
+    has_structured_location,
+)
 from failmatrix.github import FAILED, Evidence, Job, is_int
 from failmatrix.security import REDACTED
 
@@ -139,7 +144,7 @@ def _supported(classification: Classification) -> bool:
     pattern = _BAZEL_TARGET if test_id.startswith(("//", "@")) else _UNITTEST_CASE
     if "::" in test_id or pattern.fullmatch(test_id):
         return True
-    if _SOURCE_DIAGNOSTIC.match(message):
+    if _SOURCE_DIAGNOSTIC.match(message) or has_structured_location(message):
         return True
 
     frame = failure_frame(classification.stack_trace)

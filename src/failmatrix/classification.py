@@ -187,6 +187,31 @@ _GENERIC = re.compile(
 _ERROR_MARKER = re.compile(r"^(?:##\[error\]|::error(?: [^:]*)?::)\s*")
 _ERROR_PREFIX = re.compile(r"^error:\s*", re.I)
 _PYTEST_E = re.compile(r"^E\s{2,}")
+_CARGO_SECTION = re.compile(r"^---- ([\w:]+) stdout ----$")
+_CARGO_DOCTEST_PATH = re.compile(r"(?:[A-Za-z]:[/\\])?[\w.@/\\ -]+\.rs")
+_CARGO_DOCTEST_LABEL = re.compile(r"(?:[\w:<>.,& -]+ )?\(line \d+\)")
+_CARGO_PANIC = re.compile(
+    r"^thread '([\w:]+)'(?: \(\d+\))? panicked at "
+    r"((?:[A-Za-z]:[/\\])?[\w./\\ -]+\.rs:\d+:\d+):(?:\s*(.*))?$"
+)
+_CARGO_PANIC_BOUNDARY = re.compile(
+    r"^(?:---- |thread '[^']+'(?: \(\d+\))? panicked at |"
+    r"note: run with `?RUST_BACKTRACE\b|stack backtrace:|"
+    r"(?:failures|successes):$|test result:|test .+ \.\.\. |running \d+ tests?$|"
+    r"Traceback \(most recent call last\):|"
+    r"error: (?:test failed|doctest failed|could not compile)|"
+    r"::[\w-]+(?:[ \t]|::)|##\[[\w-]+\])"
+)
+_RUST_ERROR = re.compile(r"^error\[E\d{4}\]:\s*\S")
+_ESLINT_ROW = re.compile(r"^(\d+:\d+)[ \t]+(error|warning)[ \t]+(.*)$")
+_ESLINT_RULE = re.compile(r"(?:@[\w-]+/[\w-]+/|@?[\w-]+/)?[\w-]+")
+_ESLINT_FILE = re.compile(
+    r"^(?:[A-Za-z]:[/\\])?[\w.@/\\ -]+\.(?:[cm]?[jt]s|[jt]sx|vue|svelte)$"
+)
+_STRUCTURED_LOCATION = re.compile(
+    r"^((?:[A-Za-z]:[/\\])?[\w.@/\\ -]+\.(?:rs|[cm]?[jt]s|[jt]sx|vue|svelte))"
+    r":\d+:\d+(?=: (?P<kind>panic(?::|$)|error ))"
+)
 _NPM_CODE = re.compile(r"^npm (?:error|ERR!) code \S+$", re.I)
 _COLON_DIAG = re.compile(r":\d+:\d+:")
 _TS_CODE = re.compile(r"\bTS\d{4}\b", re.I)
@@ -260,7 +285,32 @@ def _normalize_location(match: re.Match[str]) -> str:
     return path
 
 
+def _explicit_path(path: str) -> bool:
+    return path.startswith(("/", "./", "../", ".\\", "..\\")) or (
+        len(path) >= 3 and path[0].isalpha() and path[1:3] in {":/", ":\\"}
+    )
+
+
+def _valid_structured_site(match: re.Match[str]) -> bool:
+    path = match[1]
+    if match["kind"].startswith("panic"):
+        return path.endswith(".rs")
+    return " " not in path or _explicit_path(path)
+
+
+def has_structured_location(message: str) -> bool:
+    """Identify source sites in the Rust and ESLint diagnostic formats."""
+    match = _STRUCTURED_LOCATION.match(message)
+    return bool(match and _valid_structured_site(match))
+
+
 def _normalize(message: str) -> str:
+    message = _STRUCTURED_LOCATION.sub(
+        lambda match: (
+            _normalize_location(match) if _valid_structured_site(match) else match[0]
+        ),
+        message,
+    )
     message = _RUNNER_PATH.sub("", message)
     message = _LOCATION.sub(_normalize_location, message)
     message = re.sub(r"(?<= at )0x[0-9a-fA-F]+(?=>|\b)", "<address>", message)
@@ -333,6 +383,19 @@ def _test_matches(node: str, label: str) -> bool:
     }
 
 
+def _cargo_doctest_id(header: str) -> str | None:
+    # The suffix and delimiter are fixed by rustdoc. Split once instead
+    # of letting ambiguous path/label spacing drive regex backtracking.
+    path, sep, label = header.rpartition(".rs - ")
+    if (
+        sep
+        and _CARGO_DOCTEST_PATH.fullmatch(path + ".rs")
+        and _CARGO_DOCTEST_LABEL.fullmatch(label)
+    ):
+        return header
+    return None
+
+
 def classify_log(
     log: str | None,
     log_status: str,
@@ -362,6 +425,7 @@ def classify_log(
         ) or not (
             (test and "::" in test)
             or _LOCATION.match(candidate.message)
+            or has_structured_location(candidate.message)
             or (candidate.exception and failure_frame(candidate.trace))
         ):
             return
@@ -438,6 +502,10 @@ def classify_log(
     attached_trailing = False
     pending_diagnosis: _Finding | None = None
     pending_trace: list[str] = []
+    cargo_test = None
+    cargo_doctest = False
+    cargo_detail_index = -1
+    eslint_file = None
     collecting = False
     cmake_error = False
 
@@ -449,12 +517,15 @@ def classify_log(
             pending_diagnosis = None
             pending_trace.clear()
 
-    for raw in lines:
+    for index, raw in enumerate(lines):
+        if index == cargo_detail_index:
+            continue
         content = _ANSI.sub("", raw) if has_ansi and "\x1b" in raw else raw
         if content and "0" <= content[0] <= "9":
             content = _TIMESTAMP.sub("", content)
         line = content.strip()
         if not line:
+            eslint_file = None
             continue
         first = line[0]
         import_mismatch = collecting and line == "import file mismatch:"
@@ -468,11 +539,17 @@ def classify_log(
                 # Shell comments printed in a runner preamble are not diagnostics.
                 continue
             if line == "::endgroup::" or line.startswith("::group::"):
+                cargo_test = None
+                eslint_file = None
                 continue
             if line == "##[endgroup]":
+                cargo_test = None
+                eslint_file = None
                 preamble_depth = max(0, preamble_depth - 1)
                 continue
             if line.startswith("##[group]"):
+                cargo_test = None
+                eslint_file = None
                 label = line.removeprefix("##[group]").strip()
                 runner_header = preamble_depth == 0 and label.lower().startswith(
                     ("run ", "post ")
@@ -492,6 +569,8 @@ def classify_log(
                     test_id = None
                     trace = []
                     source_assertion = None
+                    cargo_test = None
+                    eslint_file = None
                     attach_frames = False
                     cleanup = label.lower().startswith("post ")
                 continue
@@ -503,10 +582,113 @@ def classify_log(
             continue
         if cleanup:
             continue
+        if line.startswith("---- ") and line.endswith(" stdout ----"):
+            flush_pending()
+            cargo_section = _CARGO_SECTION.fullmatch(line)
+            cargo_test = (
+                cargo_section[1]
+                if cargo_section
+                else _cargo_doctest_id(
+                    line.removeprefix("---- ").removesuffix(" stdout ----")
+                )
+            )
+            cargo_doctest = cargo_test is not None and cargo_section is None
+            eslint_file = None
+            test_id = None
+            trace = []
+            source_assertion = None
+            attach_frames = False
+            attached_trailing = False
+            continue
+        if line in {"failures:", "successes:"} or line.startswith("test result:"):
+            cargo_test = None
+
+        # A compact formatter places the file on its own line before rows.
+        # Track only a plain source path; do not associate isolated fragments
+        # with a stale file after an intervening unrelated line.
+        if (
+            line.endswith(
+                (
+                    ".js",
+                    ".jsx",
+                    ".ts",
+                    ".tsx",
+                    ".mjs",
+                    ".cjs",
+                    ".mts",
+                    ".cts",
+                    ".vue",
+                    ".svelte",
+                )
+            )
+            and _ESLINT_FILE.fullmatch(line)
+            and (" " not in line or _explicit_path(line))
+        ):
+            eslint_file = line
+            continue
+        eslint_row = _ESLINT_ROW.fullmatch(line) if first.isdigit() else None
+        special_category = None
+        special_message = None
+        special_test = None
+        if eslint_row:
+            if eslint_row[2] == "warning":
+                continue
+            # Split columns rather than using an ambiguous regex for the free
+            # form diagnostic message. Except for parsing errors, a rule
+            # must be a separate final column.
+            row_message = eslint_row[3].strip()
+            columns = re.split(r"[ \t]{2,}", row_message)
+            if (
+                row_message.startswith("Parsing error:")
+                and row_message[len("Parsing error:") :].strip()
+            ):
+                # Stylish omits the rule column for parser diagnostics.
+                detail = row_message
+            elif len(columns) >= 2 and _ESLINT_RULE.fullmatch(columns[-1]):
+                detail = "  ".join(columns)
+            else:
+                continue
+            special_category = "lint"
+            special_message = (
+                f"{eslint_file}:{eslint_row[1]}: error {detail}"
+                if eslint_file
+                else line
+            )
+        else:
+            eslint_file = None
+        if cargo_test and first == "t" and (panic := _CARGO_PANIC.fullmatch(line)):
+            if panic[1] == cargo_test or (cargo_doctest and panic[1] == "main"):
+                detail = panic[3] or ""
+                if not detail and index + 1 < len(lines):
+                    next_line = _ANSI.sub("", lines[index + 1])
+                    next_line = _TIMESTAMP.sub("", next_line).strip()
+                    # Rust prints arbitrary panic payloads directly below the
+                    # panic site. Never consume a new section or runner marker.
+                    if (
+                        next_line
+                        and not _CARGO_PANIC_BOUNDARY.match(next_line)
+                        and not _RUST_ERROR.match(next_line)
+                        and not _ESLINT_ROW.fullmatch(next_line)
+                        and not _pytest_summary(next_line)
+                        and not _TEST.match(next_line)
+                    ):
+                        detail = next_line
+                        cargo_detail_index = index + 1
+                special_category = "test"
+                special_test = cargo_test
+                special_message = f"{panic[2]}: panic"
+                if detail:
+                    special_message += f": {detail}"
+                if special_test not in test_ids:
+                    test_ids.append(special_test)
+                if special_test not in step_ids:
+                    step_ids.append(special_test)
+                cargo_test = None
         marked_error = first in "#:" and line.startswith(("##[error]", "::error"))
         is_traceback = line.startswith("Traceback (most recent call last):")
         if (
-            not marked_error
+            special_category is None
+            and not marked_error
             and not attach_frames
             and pending_diagnosis is None
             and first not in "_>●✕-"
@@ -534,6 +716,9 @@ def classify_log(
         elif line[:6].lower() == "error:" and _NOISE.match(_ERROR_PREFIX.sub("", line)):
             continue
 
+        if _RUST_ERROR.match(line):
+            special_category = "build"
+            special_message = line
         summary = _pytest_summary(line)
         if line.startswith("FAILED CONSISTENTLY:"):
             if summary and summary[1] is None and ".py::" in summary[0]:
@@ -599,7 +784,7 @@ def classify_log(
             attached_trailing = False
         attach_frames = False
 
-        message = (summary[1] or line) if summary else line
+        message = special_message or ((summary[1] or line) if summary else line)
         if test and test[1]:
             message = f"--- FAIL: {test_id}"
         if message.startswith("E"):
@@ -608,7 +793,9 @@ def classify_log(
             message = f"AssertionError: {source_assertion}"
         exception = _EXCEPTION.match(message)
         category: str | None
-        if import_mismatch:
+        if special_category:
+            category = special_category
+        elif import_mismatch:
             category = "configuration"
         elif cmake_error and _CMAKE_MISSING_PACKAGE.match(message):
             category = "dependency"
@@ -659,6 +846,8 @@ def classify_log(
             strength = 2
         if test and not exception:
             strength = 2
+        if special_test:
+            strength = 4
         if _NPM_CODE.match(message) or message.casefold() == "lint failed!":
             strength = 2
         candidate = _Finding(
@@ -666,7 +855,9 @@ def classify_log(
             message,
             step,
             exception["type"] if exception else None,
-            None if import_mismatch else test_id,
+            special_test
+            if special_category
+            else (None if import_mismatch else test_id),
             tuple(trace)
             if exception or (test_id and message.startswith("assert "))
             else (),
