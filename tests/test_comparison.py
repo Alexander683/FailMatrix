@@ -27,11 +27,11 @@ from typer.testing import CliRunner
 
 from failmatrix import comparison_cli, comparison_collection, comparison_reporting
 from failmatrix.cli import app
-from failmatrix.comparison import Observation, Revision, compare
+from failmatrix.comparison import LinkedAttempt, Observation, Revision, compare
 from failmatrix.comparison_collection import collect
 from failmatrix.github import GitHubClient
 from failmatrix.history import storage
-from failmatrix.history.models import HistoryError, Repository
+from failmatrix.history.models import AttemptRecord, HistoryError, JobRecord, Repository
 from failmatrix.security import Redactor
 
 REPO = Repository(12, "octo/shop", "public")
@@ -123,6 +123,66 @@ def test_reused_run_is_one_execution_even_with_multiple_jobs():
         "insufficient_evidence"
     ] * 2
     assert [item["occurrence_count"] for item in report["findings"]] == [1, 1]
+
+
+@pytest.mark.parametrize("reuse_run", [False, True])
+def test_passing_peer_requires_independent_run_online_and_offline(tmp_path, reuse_run):
+    failure = observation(1)
+    peer = passing(2, run_id=failure.run_id, attempt=2) if reuse_run else passing(2)
+    rows = [failure, peer]
+    first = revision(1)
+    revisions = [first, revision(2, head=first.head) if reuse_run else revision(2)]
+    store = storage.SQLiteStore(tmp_path / "history.sqlite")
+    for item, row in zip(revisions, rows, strict=True):
+        signatures = ((FINGERPRINT, "test"),) if row.fingerprint else ()
+        job = JobRecord(
+            row.job_id,
+            row.started_at,
+            row.name,
+            row.configuration,
+            row.status,
+            row.conclusion,
+            row.log_status,
+            row.log_scope,
+            4 if signatures else 0,
+            signatures,
+        )
+        attempt = AttemptRecord(
+            row.run_id,
+            row.workflow_id,
+            row.workflow_path,
+            "main",
+            row.event,
+            row.started_at,
+            row.attempt,
+            item.head,
+            "[]",
+            row.started_at,
+            row.attempt_status,
+            row.attempt_conclusion,
+            (job,),
+        )
+        links = LinkedAttempt(
+            attempt,
+            row.workflow_digest,
+            row.provenance,
+            row.inventory_complete,
+            {(row.job_id, FINGERPRINT): 2} if signatures else {},
+        )
+        store.save(REPO, [attempt], comparison=(item, [links]))
+
+    online = compare(REPO, [1, 2], revisions, rows, [])
+    saved_revisions, saved_rows, capped = store.comparison_rows(REPO, [1, 2], 2)
+    offline = compare(REPO, [1, 2], saved_revisions, saved_rows, [], offline=True)
+    assert not capped
+    assert online["coverage"] == offline["coverage"]
+    assert online["findings"] == offline["findings"]
+    finding = online["findings"][0]
+    assert finding["status"] == (
+        "observed_in_one_pr" if reuse_run else "potentially_pr_specific"
+    )
+    assert finding["comparable_successful_step_prs"] == ([] if reuse_run else [2])
+    assert finding["occurrence_count"] == 1
 
 
 @pytest.mark.parametrize(
