@@ -27,7 +27,7 @@ runs:
         venv="$(mktemp -d "$RUNNER_TEMP/failmatrix-venv.XXXXXXXX")"
         python -I -m venv "$venv"
         "$venv/bin/python" -I -m pip --isolated --disable-pip-version-check install \
-          --index-url https://pypi.org/simple --only-binary=:all: failmatrix==0.1.2
+          --index-url https://pypi.org/simple --only-binary=:all: failmatrix==0.2.0
         printf 'python=%s\n' "$venv/bin/python" >> "$GITHUB_OUTPUT"
     - name: Generate FailMatrix report
       id: report
