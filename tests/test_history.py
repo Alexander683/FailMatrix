@@ -21,6 +21,7 @@ from contextlib import closing
 from dataclasses import replace
 
 import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 
 from failmatrix import cli
@@ -421,7 +422,8 @@ def test_history_status_detects_missing_tables_without_writing(tmp_path):
 def test_history_subcommand_help_shows_parent_option_order(command):
     result = CliRunner().invoke(cli.app, ["history", command, "--help"])
     assert result.exit_code == 0
-    assert "history --db PATH status" in " ".join(result.stdout.split())
+    help_text = Text.from_ansi(result.stdout).plain
+    assert "history --db PATH status" in " ".join(help_text.split())
 
 
 def test_cli_routes_filters_and_subcommands_without_implicit_storage(
