@@ -25,7 +25,7 @@ import httpx
 import pytest
 from typer.testing import CliRunner
 
-from failmatrix import comparison_cli, comparison_collection
+from failmatrix import comparison_cli, comparison_collection, comparison_reporting
 from failmatrix.cli import app
 from failmatrix.comparison import Observation, Revision, compare
 from failmatrix.comparison_collection import collect
@@ -180,6 +180,67 @@ def test_specificity_requires_every_peer_to_cover_the_step(peers, complete, stat
         [],
     )
     assert report["findings"][0]["status"] == status
+
+
+@pytest.mark.parametrize("markdown", [True, False])
+def test_render_lists_comparable_passing_step_prs(markdown):
+    report = compare(
+        REPO,
+        [1, 3, 2],
+        [revision(1), revision(2), revision(3)],
+        [observation(1), passing(3), passing(2)],
+        [],
+    )
+    assert report["findings"][0]["status"] == "potentially_pr_specific"
+    rendered = comparison_reporting.render(report, markdown=markdown)
+    assert (
+        "Comparable passing step observed in #2, #3 "
+        "(no individual test pass attested)." in rendered
+    )
+
+
+@pytest.mark.parametrize(
+    "markdown,expected",
+    [
+        (True, r"#2 \# x, #\[y\]\(https\://example.com\)"),
+        (False, "#2 # x, #[y](https://example.com)"),
+    ],
+)
+def test_render_sanitizes_comparable_passing_step_prs(markdown, expected):
+    report = compare(
+        REPO,
+        [1, 2],
+        [revision(1), revision(2)],
+        [observation(1), passing(2)],
+        [],
+    )
+    finding = report["findings"][0]
+    finding["comparable_successful_step_prs"] = ["2\n# x", "[y](https://example.com)"]
+    rendered = comparison_reporting.render(report, markdown=markdown)
+    line = next(
+        row for row in rendered.splitlines() if row.startswith("Comparable passing")
+    )
+    assert line == (
+        f"Comparable passing step observed in {expected} "
+        "(no individual test pass attested)."
+    )
+
+
+@pytest.mark.parametrize("markdown", [True, False])
+def test_render_omits_comparable_passing_line_without_peers(markdown):
+    report = compare(
+        REPO,
+        [1, 2],
+        [revision(1), revision(2)],
+        [observation(1), observation(2, base="b" * 40)],
+        [],
+    )
+    assert report["findings"]
+    assert not any(
+        item["comparable_successful_step_prs"] for item in report["findings"]
+    )
+    rendered = comparison_reporting.render(report, markdown=markdown)
+    assert "Comparable passing step" not in rendered
 
 
 def mock_github(
