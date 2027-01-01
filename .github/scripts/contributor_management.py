@@ -33,6 +33,7 @@ ELIGIBLE_LABELS = {"good first issue", "help wanted"}
 BLOCKED_LABELS = {"duplicate", "invalid", "wontfix", "question", "blocked"}
 WOCS_LEVELS = {"level 1", "level 2", "level 3"}
 WOCS_LABELS = {"wocs", *WOCS_LEVELS}
+_PENDING_RELEASE = re.compile(r"<!-- failmatrix:assignment-release-pending:(\d+) -->\Z")
 _LOGIN = re.compile(r"[A-Za-z0-9-]{1,39}")
 _INTEREST = re.compile(
     r"^### Contributor interest\s*\n\s*"
@@ -99,8 +100,8 @@ class GitHub:
     def comments(self, number: int) -> list[dict[str, Any]]:
         return self.request(f"issues/{number}/comments?per_page=100", paginate=True)
 
-    def comment(self, number: int, text: str, marker: str) -> None:
-        self.request(
+    def comment(self, number: int, text: str, marker: str) -> dict[str, Any]:
+        return self.request(
             f"issues/{number}/comments", "POST", {"body": f"{text}\n\n{marker}"}
         )
 
@@ -373,15 +374,16 @@ def evaluate(api: GitHub, pulls: list[dict[str, Any]]) -> dict[int, Decision]:
     for pull in sorted(pulls, key=lambda item: item["number"]):
         number = pull["number"]
         user = pull["user"]
-        links = issue_links(pull["body"])
-        refs = {ref for target, ref in links if target in {None, api.repo.casefold()}}
+        repo = api.repo.casefold()
+        links = {(target or repo, ref) for target, ref in issue_links(pull["body"])}
+        refs = {ref for target, ref in links if target == repo}
         unambiguous = len(links) == 1
         if owner(api, user) or (user["type"], user["login"]) == (
             "Bot",
             "dependabot[bot]",
         ):
             outcomes[number] = Decision(True, "Repository owner or Dependabot.")
-            for ref in refs:
+            for ref in refs if unambiguous else ():
                 claimed.setdefault(ref, number)
             continue
         try:
@@ -389,10 +391,10 @@ def evaluate(api: GitHub, pulls: list[dict[str, Any]]) -> dict[int, Decision]:
                 outcomes[number] = Decision(
                     True, "Maintainer exception recorded in this PR."
                 )
-                for ref in refs:
+                for ref in refs if unambiguous else ():
                     claimed.setdefault(ref, number)
                 continue
-            if len(refs) != 1:
+            if not unambiguous or not refs:
                 reason = "Add one same-repository issue using Fixes #NUMBER."
                 instruction = (
                     "Link a valid issue in this repository using `Fixes #<number>` "
@@ -425,9 +427,7 @@ def evaluate(api: GitHub, pulls: list[dict[str, Any]]) -> dict[int, Decision]:
                 outcomes[number] = Decision(
                     False,
                     reason,
-                    f"{reason} Link an open issue assigned to you."
-                    if unambiguous
-                    else None,
+                    f"{reason} Link an open issue assigned to you.",
                 )
             elif not human(user) or user["login"].casefold() not in assignees(issue):
                 current = [human(assignee) for assignee in issue["assignees"]]
@@ -452,14 +452,14 @@ def evaluate(api: GitHub, pulls: list[dict[str, Any]]) -> dict[int, Decision]:
                 outcomes[number] = Decision(
                     False,
                     f"Ask a maintainer to assign you to #{ref}.",
-                    warning if unambiguous else None,
+                    warning,
                 )
             elif ref in claimed:
                 reason = f"PR #{claimed[ref]} is already addressing #{ref}."
                 outcomes[number] = Decision(
                     False,
                     reason,
-                    f"{reason} Please coordinate there." if unambiguous else None,
+                    f"{reason} Please coordinate there.",
                     claimed[ref],
                 )
             else:
@@ -725,10 +725,60 @@ def protects_assignment(
     return any(linked_at.get(pr, assigned_at) < deadline for pr in candidates)
 
 
+def finish_expiry_notice(
+    api: GitHub, number: int, notice: dict[str, Any], claim: dict[str, Any], author: str
+) -> None:
+    deadline = moment(claim["created_at"]) + ASSIGNMENT_WINDOW
+    api.request(
+        f"issues/comments/{int(notice['id'])}",
+        "PATCH",
+        {
+            "body": (
+                f"@{author}, your assignment to issue #{number} expired at "
+                f"{deadline_text(deadline)} and was released.\n\n"
+                f"<!-- failmatrix:assignment-release:{int(claim['id'])} -->"
+            )
+        },
+    )
+
+
+def retry_expiry_notices(
+    api: GitHub, number: int, comments: list[dict[str, Any]]
+) -> None:
+    pending = {
+        int(match[1]): comment
+        for comment in comments
+        if comment["user"]["login"] == BOT
+        and (match := _PENDING_RELEASE.search(comment["body"]))
+    }
+    if not pending:
+        return
+    claims: dict[str, dict[str, Any]] = {}
+    for event in assignment_events(api, number):
+        if event.get("event") not in {"assigned", "unassigned"}:
+            continue
+        author = human(event.get("assignee") or {})
+        if not author:
+            continue
+        login = author.casefold()
+        if event["event"] == "assigned":
+            claims[login] = event
+        elif (claim := claims.pop(login, None)) and claim["id"] in pending:
+            if (event.get("actor") or {}).get("login") == BOT and moment(
+                event["created_at"]
+            ) >= moment(claim["created_at"]) + ASSIGNMENT_WINDOW:
+                finish_expiry_notice(api, number, pending[claim["id"]], claim, author)
+
+
 def expire_assignment(
     api: GitHub, issue: dict[str, Any], pulls: list[dict[str, Any]], now: datetime
 ) -> bool:
     number = issue["number"]
+    if "pull_request" in issue:
+        return False
+    comments = api.comments(number) if issue.get("comments") else []
+    # Recover prior releases even if a new assignment is already in place.
+    retry_expiry_notices(api, number, comments)
     if not eligible(issue) or issue.get("locked") or len(issue["assignees"]) != 1:
         return False
     author = human(issue["assignees"][0])
@@ -747,7 +797,7 @@ def expire_assignment(
         return False
     if now < deadline:
         marker = f"<!-- failmatrix:assignment-reminder:{int(claim['id'])} -->"
-        if not bot_marker(api.comments(number), marker):
+        if not bot_marker(comments, marker):
             api.comment(
                 number,
                 f"@{author}, submit a linked PR for issue #{number} by "
@@ -764,17 +814,24 @@ def expire_assignment(
         api, number, login, assigned_at, open_pulls(api), fresh_events
     ):
         return False
+    marker = f"<!-- failmatrix:assignment-release-pending:{int(claim['id'])} -->"
+    notice = bot_marker(comments, marker)
+    if notice is None:
+        notice = api.comment(
+            number,
+            f"@{author}, the assignment deadline for issue #{number} passed at "
+            f"{deadline_text(deadline)}. The bot is processing its release.",
+            marker,
+        )
+        # The comment request leaves time for a maintainer to replace the claim.
+        if bot_claim(assignment_events(api, number), login) != claim:
+            return False
     updated = api.request(
         f"issues/{number}/assignees", "DELETE", {"assignees": [author]}
     )
     if login in assignees(updated):
         return False
-    api.comment(
-        number,
-        f"@{author}, your assignment to issue #{number} expired at "
-        f"{deadline_text(deadline)}. The issue is available again.",
-        f"<!-- failmatrix:assignment-release:{int(claim['id'])} -->",
-    )
+    finish_expiry_notice(api, number, notice, claim, author)
     return True
 
 
