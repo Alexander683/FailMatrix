@@ -104,6 +104,26 @@ def evaluate(store, **filters):
         return detect(rows)
 
 
+@pytest.mark.parametrize("name", ["GH_TOKEN", "GITHUB_TOKEN"])
+def test_manifest_ignores_blank_tokens(tmp_path, monkeypatch, name):
+    other = "GITHUB_TOKEN" if name == "GH_TOKEN" else "GH_TOKEN"
+    monkeypatch.delenv(other, raising=False)
+    monkeypatch.setenv(name, " ")
+    data = payload(attempt(1, "success"), "passed", test="test_api.py::test_case[a b]")
+    manifest(tmp_path, data)
+
+
+@pytest.mark.parametrize("name", ["GH_TOKEN", "GITHUB_TOKEN"])
+def test_manifest_rejects_trimmed_token(tmp_path, monkeypatch, name):
+    other = "GITHUB_TOKEN" if name == "GH_TOKEN" else "GH_TOKEN"
+    monkeypatch.delenv(other, raising=False)
+    monkeypatch.setenv(name, "  fixture-value\n")
+    data = payload(attempt(1, "success"), "passed")
+    data["context"]["selector"] = "pytest -k fixture-value"
+    with pytest.raises(HistoryError, match="invalid or sensitive text"):
+        manifest(tmp_path, data)
+
+
 def test_confidence_is_deterministic_and_duplicates_do_not_inflate_it(tmp_path):
     store = SQLiteStore(tmp_path / "history.db")
     states = ["failure", "success", "failure", "success"]
