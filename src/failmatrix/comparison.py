@@ -181,6 +181,7 @@ def compare(
         if not revision or not revision.complete or not candidates:
             return None
         expected = None
+        independent = False
         for candidate in candidates:
             if candidate.conclusion != "success":
                 return None
@@ -188,7 +189,8 @@ def compare(
             if context is None or (expected is not None and context != expected):
                 return None
             expected = context
-        return expected
+            independent |= len(run_owners[candidate.run_id]) == 1
+        return expected if independent else None
 
     buckets: dict[
         tuple[int | None, str, str | None, int | None],

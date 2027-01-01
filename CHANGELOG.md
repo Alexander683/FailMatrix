@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- Preserve ambiguity in retained test reports when history pruning removes a same-named job.
+- Reject duplicate PR job names in attribution and exclude shared workflow runs from independent passing-peer evidence.
+- Require failure-to-pass transitions in at least two distinct comparable runs for high flaky confidence.
 - Keep attribution inconclusive when duplicate step numbers or incomplete listings make comparisons ambiguous.
 - Preserve test assertion classifications and ignore informational GitHub Actions notices.
 - Try the failed-step log after a job log stream is interrupted, within existing collection limits.

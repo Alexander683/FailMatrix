@@ -499,6 +499,23 @@ def test_duplicate_step_numbers_cannot_support_baseline_or_rerun():
     assert verdict.baselines[0].relation == "incompatible_execution"
 
 
+@pytest.mark.parametrize("rerun", [False, True])
+def test_duplicate_pr_job_names_cannot_support_attribution(rerun):
+    evidence = pr_evidence(rerun=rerun)
+    jobs = evidence.runs[0].attempts[0].jobs
+    jobs.append(Job(metadata(102, "success")))
+    verdict, _ = exercise(evidence=evidence, unavailable=rerun)
+    assert verdict.verdict == "inconclusive"
+    assert not verdict.baselines and not verdict.pr_reruns
+    assert "The PR job name is ambiguous within its attempt." in verdict.reasons
+
+    jobs.pop()
+    control, _ = exercise(evidence=evidence, unavailable=rerun)
+    assert control.verdict == (
+        "possible flaky behavior" if rerun else "suspected PR regression"
+    )
+
+
 @pytest.mark.parametrize("kwargs", [{"baseline_total": 2}, {"baseline_job_total": 2}])
 def test_short_baseline_listing_cannot_support_a_pass(kwargs):
     verdict, _ = exercise(**kwargs)
@@ -648,11 +665,10 @@ def test_passing_and_failing_matrix_jobs_do_not_imply_flaky_reruns():
 
 
 def test_shared_baseline_requests_and_logs_are_cached_across_occurrences():
-    pr = pr_evidence(
-        pr_jobs=[
-            Job(metadata(100, "failure"), "downloaded", LOG),
-            Job(metadata(101, "failure"), "downloaded", LOG),
-        ]
+    pr = pr_evidence()
+    run = pr.runs[0]
+    run.attempts.append(
+        Attempt(2, run.metadata, [Job(metadata(101, "failure"), "downloaded", LOG)])
     )
     verdict, requests = exercise(
         evidence=pr,

@@ -414,6 +414,11 @@ def attribute_failures(
                 reasons.add("The PR attempt job listing is incomplete.")
                 all_pass = False
                 continue
+            name = job.metadata.get("name")
+            if sum(item.metadata.get("name") == name for item in attempt.jobs) > 1:
+                reasons.add("The PR job name is ambiguous within its attempt.")
+                all_pass = False
+                continue
             source = _pr_execution_sha(evidence, run, sha)
             pr = evidence.pull_request or {}
             merge = pr.get("merge_commit_sha")
