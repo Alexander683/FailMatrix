@@ -240,6 +240,28 @@ def test_pr_eligibility_blocks_missing_invalid_and_duplicate_issues():
     assert "PR #4" in results[5][1]
 
 
+@pytest.mark.parametrize("author", [alice, {"login": "owner", "type": "User"}])
+def test_ambiguous_earlier_pr_does_not_reserve_local_issue(author):
+    api = Mock(repo="owner/repo")
+    api.comments.return_value = []
+    earlier = pull(41, "Fixes #7\nFixes other/repo#8", author)
+    later = {**pull(42, "Fixes #7"), "created_at": "2026-01-03T00:00:00Z"}
+    api.request.side_effect = lambda path: {
+        "issues/7": issue(alice),
+        "pulls/41": earlier,
+        "pulls/42": later,
+    }[path]
+    decisions = MODULE["evaluate"](api, [earlier, later])
+    assert decisions[41].passed is (author != alice)
+    assert decisions[41].warning is None
+    assert decisions[42].passed and decisions[42].duplicate is None
+    MODULE["warn_ineligible"](
+        api, later, decisions[42], datetime(2026, 1, 2, tzinfo=UTC)
+    )
+    api.comment.assert_not_called()
+    assert all(len(call.args) == 1 for call in api.request.call_args_list)
+
+
 def test_exception_requires_current_maintainer_access_and_can_be_revoked():
     api = Mock(repo="owner/repo")
     candidate = pull(42, None)
@@ -648,11 +670,12 @@ def claim(created="2026-01-01T00:00:00Z", event_id=123, actor="github-actions[bo
         (168, False, "manual", None),
         (168, False, "reassigned", None),
         (168, False, "race", None),
+        (168, False, "notice-race", "pending"),
     ],
 )
 def test_assignment_deadline_and_protection(hours, previous, protection, action):
     api = Mock(repo="owner/repo")
-    saved = {**issue(alice), "number": 42}
+    saved = {**issue(alice), "number": 42, "comments": int(previous)}
     events = [claim(actor="owner" if protection == "manual" else "github-actions[bot]")]
     new_claim = claim("2026-01-07T00:00:00Z", 124)
     if protection == "reassigned":
@@ -691,7 +714,13 @@ def test_assignment_deadline_and_protection(hours, previous, protection, action)
                 },
             }
         )
-    timelines = iter([events, [*events, new_claim] if protection == "race" else events])
+    timelines = iter(
+        [
+            events,
+            [*events, new_claim] if protection == "race" else events,
+            [*events, new_claim] if protection == "notice-race" else events,
+        ]
+    )
     api.request.side_effect = lambda path, method="GET", *args, **kwargs: (
         next(timelines)
         if "/timeline" in path
@@ -715,13 +744,83 @@ def test_assignment_deadline_and_protection(hours, previous, protection, action)
             }
         ]
     )
+    api.comment.return_value = {"id": 234}
     now = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(hours=hours)
     assert MODULE["expire_assignment"](api, saved, pulls, now) == (action == "release")
+    if action != "release":
+        assert all("DELETE" not in call.args for call in api.request.call_args_list)
     if action:
         assert action in api.comment.call_args.args[-1]
         assert "2026-01-08 00:00:00 UTC" in api.comment.call_args.args[1]
     else:
         api.comment.assert_not_called()
+
+
+@pytest.mark.parametrize("saved_despite_error", [False, True])
+@pytest.mark.parametrize("reassigned", [None, alice, bob])
+def test_expiry_notice_recovers_after_unassignment_without_duplicate_writes(
+    saved_despite_error, reassigned
+):
+    api = Mock(repo="owner/repo")
+    current = {**issue(alice), "number": 42, "comments": 0}
+    events = [claim()]
+    comments = []
+    api.comments.side_effect = lambda number: list(comments)
+    api.linked_prs.return_value = {"nodes": [], "pageInfo": {"hasNextPage": False}}
+    writes = []
+    now = datetime(2026, 1, 8, tzinfo=UTC)
+
+    def comment(number, body, marker):
+        notice = {
+            "id": 234,
+            "body": f"{body}\n\n{marker}",
+            "user": {"login": MODULE["BOT"]},
+        }
+        comments.append(notice)
+        current["comments"] = 1
+        return notice
+
+    def request(path, method="GET", body=None, **kwargs):
+        if method == "DELETE":
+            writes.append(method)
+            current["assignees"] = []
+            events.append(
+                {
+                    **claim("2026-01-08T00:00:00Z", 124),
+                    "event": "unassigned",
+                }
+            )
+            return current
+        if method == "PATCH":
+            assert path == "issues/comments/234"
+            writes.append(method)
+            if writes.count(method) == 1:
+                if saved_despite_error:
+                    comments[0]["body"] = body["body"]
+                raise RuntimeError("notification response lost")
+            comments[0]["body"] = body["body"]
+            return comments[0]
+        if "/timeline" in path:
+            return list(events)
+        return [] if path.startswith("pulls?") else current
+
+    api.comment.side_effect = comment
+    api.request.side_effect = request
+    with pytest.raises(RuntimeError, match="notification response lost"):
+        MODULE["expire_assignment"](api, current, [], now)
+    if reassigned:
+        current["assignees"] = [reassigned]
+        events.append({**claim("2026-01-08T00:30:00Z", 125), "assignee": reassigned})
+    for hours in (1, 2):
+        assert not MODULE["expire_assignment"](
+            api, current, [], now + timedelta(hours=hours)
+        )
+    assert current["assignees"] == ([reassigned] if reassigned else [])
+    assert writes == (
+        ["DELETE", "PATCH"] if saved_despite_error else ["DELETE", "PATCH", "PATCH"]
+    )
+    api.comment.assert_called_once()
+    assert "<!-- failmatrix:assignment-release:123 -->" in comments[0]["body"]
 
 
 def test_stale_unassign_cannot_remove_a_new_claim():
