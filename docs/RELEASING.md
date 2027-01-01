@@ -1,15 +1,13 @@
 # FailMatrix release procedure
 
-Version **0.1.2** was released on PyPI on 2026-12-29. Its wheel was
-independently installed from PyPI with a cold cache and exercised outside the
-checkout. See the
-[v0.1.2 release](https://github.com/Mohit-25-tech/FailMatrix/releases/tag/v0.1.2),
-[PyPI listing](https://pypi.org/project/failmatrix/0.1.2/), and the previous
-[v0.1.1 post-release audit](POST_RELEASE_AUDIT.md).
+Version **0.2.0** was released on PyPI on 2027-01-01 UTC. Its wheel passed a
+cold-cache installation, dependency checks, and CLI smoke tests outside the
+checkout. See the [PyPI release](https://pypi.org/project/failmatrix/0.2.0/)
+and [publish workflow run](https://github.com/Mohit-25-tech/FailMatrix/actions/runs/53106066626).
 
 The `pypi` environment authorizes exact tags `v0.1.0`, `v0.1.1`, `v0.1.2`, and
 `v0.2.0`. The **Protect Release Tags** ruleset (`30628967`) protects
-`refs/tags/v0.1.0`, `refs/tags/v0.1.1`, and `refs/tags/v0.1.2`.
+`refs/tags/v0.1.0`, `refs/tags/v0.1.1`, `refs/tags/v0.1.2`, and `refs/tags/v0.2.0`.
 
 To protect future releases without blocking authorized tag creation:
 
@@ -47,14 +45,15 @@ unpublished PyPI version:
    - After release approval, dispatch `publish-pypi.yml` at `refs/tags/vX.Y.Z`.
    - Verify `failmatrix==X.Y.Z` installs cleanly from PyPI in a fresh,
      cold-cache environment outside the checkout.
+   - Add `refs/tags/vX.Y.Z` to ruleset `30628967` after publication.
 
 3. **Stage 2 — Post-publish PR (against `main`):**
    - Bump `action.yml`'s pinned `failmatrix==X.Y.Z` install now that `X.Y.Z` is
      live on PyPI.
    - Update `README.md`, `CHANGELOG.md`, and this file with the actual
      publication date, PyPI link, and released availability labels.
-   - Merge through required checks, create the GitHub Release for `vX.Y.Z`, and
-     add `refs/tags/vX.Y.Z` to ruleset `30628967`.
+   - Merge through required checks, smoke-test the updated action, and create
+     the GitHub Release for `vX.Y.Z` from the verified changelog.
 
 The OpenSSF Scorecard workflow reports advisory results in its Actions job
 summary on main updates, weekly, or on manual dispatch. The weekly
