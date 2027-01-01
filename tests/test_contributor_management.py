@@ -47,22 +47,10 @@ def command(body, user=alice):
 @pytest.mark.parametrize(
     ("body", "current", "method", "message"),
     [
-        ("/assign", issue(), "POST", "Assigned to you"),
-        ("/assign", issue(alice), None, "already have this assignment"),
+        ("/assign", issue(), None, "command is retired"),
         ("/unassign", issue(alice, bob), "DELETE", "released"),
-        ("/assign", issue(bob), None, "already assigned"),
-        ("/assign", issue(state="closed"), None, "Choose an open issue"),
-        (
-            "/assign",
-            issue(labels=("invalid", "help wanted")),
-            None,
-            "Choose an open issue",
-        ),
         ("/unassign", issue(bob), None, "only release your own"),
-        ("Can I work on this?", issue(), None, "Use `/assign`"),
-        ("I want to work on this issue..", issue(), None, "Use `/assign`"),
-        ("I'd like to take this issue", issue(), None, "Use `/assign`"),
-        ("Would you assign this to me please?", issue(), None, "Use `/assign`"),
+        ("I want to work on this issue..", issue(), None, "Contributor interest"),
     ],
 )
 def test_assignment(body, current, method, message):
@@ -71,7 +59,7 @@ def test_assignment(body, current, method, message):
     api.request.side_effect = [
         current,
         [],
-        issue(alice) if method == "POST" else issue(bob),
+        issue(bob),
     ]
     assert assign(api, 42, command(body))
     assert message in api.comment.call_args.args[1]
@@ -103,6 +91,107 @@ def test_bot_user_and_repeated_commands():
     api.comment.reset_mock()
     assert not assign(api, 42, command("/assign"))
     api.request.assert_not_called()
+    api.comment.assert_not_called()
+
+
+def opted_in():
+    return {
+        **issue(labels=("bug", "help wanted")),
+        "user": alice,
+        "created_at": "2026-01-01T00:00:00Z",
+        "body": "### Contributor interest\n\n- [X] I would like to work on this issue.",
+    }
+
+
+@pytest.mark.parametrize("action", ["opened", "labeled", "unassigned"])
+def test_interest_events_only_assign_on_open_or_eligible_label(action):
+    api = Mock()
+    api.comments.return_value = []
+    saved = opted_in()
+    # Closed issues and open PRs do not count toward the three-issue cap.
+    api.request.side_effect = [
+        saved,
+        [],
+        [issue(), issue(), issue(state="closed"), {**issue(), "pull_request": {}}],
+        saved,
+        issue(alice),
+    ]
+    event = {
+        "action": action,
+        "label": {"name": "help wanted"},
+        "issue": {"number": 42},
+    }
+    MODULE["run"](api, "issues", "issues", event, datetime(2026, 1, 2, tzinfo=UTC))
+    if action == "unassigned":
+        api.request.assert_not_called()
+        api.comment.assert_not_called()
+        return
+    assert api.request.call_args.args == (
+        "issues/42/assignees",
+        "POST",
+        {"assignees": ["Alice"]},
+    )
+    assert api.comment.call_args.args[:2] == (
+        42,
+        "@Alice, issue #42 is assigned to you.",
+    )
+
+
+@pytest.mark.parametrize(
+    "blocked",
+    [
+        "unchecked",
+        "assigned",
+        "ineligible",
+        "bot",
+        "cap",
+        "changed",
+        "unconfirmed",
+        "notified",
+        "released",
+    ],
+)
+def test_interest_assignment_guards(blocked):
+    api = Mock()
+    api.comments.return_value = []
+    saved = opted_in()
+    if blocked == "unchecked":
+        saved["body"] = saved["body"].replace("[X]", "[ ]")
+    elif blocked == "assigned":
+        saved["assignees"] = [bob]
+    elif blocked == "ineligible":
+        saved["labels"] = [{"name": "bug"}]
+    elif blocked == "bot":
+        saved["user"] = {"login": "bot", "type": "Bot"}
+    elif blocked == "notified":
+        api.comments.return_value = [
+            {
+                "user": {"login": "github-actions[bot]"},
+                "body": "<!-- failmatrix:issue-author-assignment -->",
+            }
+        ]
+    latest = {**saved, "assignees": [bob]} if blocked == "changed" else saved
+    timeline = (
+        [
+            {
+                "event": "unassigned",
+                "assignee": alice,
+                "created_at": "2026-01-02T00:00:00Z",
+            }
+        ]
+        if blocked == "released"
+        else []
+    )
+    api.request.side_effect = [
+        saved,
+        timeline,
+        [issue()] * 3 if blocked == "cap" else [],
+        latest,
+        issue(),
+    ]
+    MODULE["assign_issue_author"](api, 42)
+    writes = [call for call in api.request.call_args_list if len(call.args) > 1]
+    assert len(writes) == (blocked == "unconfirmed")
     api.comment.assert_not_called()
 
 
@@ -183,7 +272,7 @@ def test_exception_requires_current_maintainer_access_and_can_be_revoked():
         (
             "Fixes #7",
             issue(),
-            "Please comment `/assign` on issue [#7](https://github.com/owner/repo/issues/7)",
+            "Ask a maintainer to assign you to issue [#7](https://github.com/owner/repo/issues/7)",
         ),
         (
             "Fixes #7",
