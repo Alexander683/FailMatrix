@@ -39,6 +39,10 @@ _PYTEST_PREFIX = re.compile(
 )
 _PYTEST_SEPARATOR = re.compile(r"\s+-\s+")
 _UNDERSCORES = re.compile(r"^_+\s+((?:test_|Test)\S.*?)\s+_+$")
+_PYTEST_COLLECTION = re.compile(r"^_+\s+ERROR collecting .+\s+_+$")
+_CMAKE_MISSING_PACKAGE = re.compile(
+    r"""^Could not find a package configuration file provided by ["'][^"']+["']"""
+)
 _TEST = re.compile(
     r"^(?:--- FAIL:\s+(\S+)|(?:FAIL|ERROR):\s+([^\s]+\s+\([^)]+\))|[●✕]\s+(.+))"
 )
@@ -103,7 +107,9 @@ _RULES = tuple(
         (
             "resource",
             r"out of memory|oomkilled|\bENOMEM\b|\bENOSPC\b|no space left on device"
-            r"|cannot allocate memory|MemoryError\b",
+            r"|cannot allocate memory|MemoryError\b"
+            r"|^(?:error:\s*)?(?:failed to createartifact:\s*)?"
+            r"artifact storage quota has been hit\b",
         ),
         (
             "timeout",
@@ -123,7 +129,12 @@ _RULES = tuple(
             r"no matching distribution|could not find a version that satisfies"
             r"|resolutionimpossible|unsatisfiable|unable to resolve dependenc"
             r"|cannot find module|ModuleNotFoundError|ERR_MODULE_NOT_FOUND"
-            r"|could not resolve (?:dependencies|package)|\bERESOLVE\b",
+            r"|could not resolve (?:dependencies|package)|\bERESOLVE\b"
+            r"|^npm (?:error|err!) `?npm ci`? can only install packages when your "
+            r"package\.json and (?:package-lock\.json(?: or npm-shrinkwrap\.json)?"
+            r"|npm-shrinkwrap\.json) (?:are|is) in sync\b"
+            r"|^error:\s*these packages do not match the hashes "
+            r"from the requirements file\b",
         ),
         (
             "typecheck",
@@ -196,6 +207,7 @@ _CLASSIFY_LITERALS = tuple(
         "|unrecognized arguments|yaml|missing required|compilation|undefined reference"
         "|linker command|could not compile|title |policy |gh013:|cla "
         "|contributor license|ruleset|not squashed|regression|threshold"
+        "|artifact storage quota|npm ci|import file mismatch:"
     ).split("|")
 )
 _SUPPORTED = {"downloaded", "truncated", "timed_out", "interrupted"}
@@ -426,6 +438,8 @@ def classify_log(
     attached_trailing = False
     pending_diagnosis: _Finding | None = None
     pending_trace: list[str] = []
+    collecting = False
+    cmake_error = False
 
     def flush_pending() -> None:
         nonlocal pending_diagnosis
@@ -443,6 +457,12 @@ def classify_log(
         if not line:
             continue
         first = line[0]
+        import_mismatch = collecting and line == "import file mismatch:"
+        collecting = first == "_" and _PYTEST_COLLECTION.fullmatch(line) is not None
+        if first == "C" and line.startswith("CMake Error at "):
+            cmake_error = line.endswith(" (find_package):")
+        elif cmake_error and not content[0].isspace():
+            cmake_error = False
         if first in "#:":
             if preamble_depth and line.startswith("# "):
                 # Shell comments printed in a runner preamble are not diagnostics.
@@ -587,11 +607,17 @@ def classify_log(
         if message == "AssertionError" and source_assertion and not summary:
             message = f"AssertionError: {source_assertion}"
         exception = _EXCEPTION.match(message)
-        category = (
-            "test"
-            if exception and exception["type"].rsplit(".", 1)[-1] == "AssertionError"
-            else next((name for name, rule in _RULES if rule.search(message)), None)
-        )
+        category: str | None
+        if import_mismatch:
+            category = "configuration"
+        elif cmake_error and _CMAKE_MISSING_PACKAGE.match(message):
+            category = "dependency"
+        elif exception and exception["type"].rsplit(".", 1)[-1] == "AssertionError":
+            category = "test"
+        else:
+            category = next(
+                (name for name, rule in _RULES if rule.search(message)), None
+            )
         lint_annotation = (
             category is None
             and marked_error
@@ -640,7 +666,7 @@ def classify_log(
             message,
             step,
             exception["type"] if exception else None,
-            test_id,
+            None if import_mismatch else test_id,
             tuple(trace)
             if exception or (test_id and message.startswith("assert "))
             else (),
