@@ -439,6 +439,83 @@ def test_rollout_ignores_unset_malformed_and_future_cutoffs(value):
     assert MODULE["rollout_cutoff"]("2026-01-02T00:00:00Z", now) == now
 
 
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("new-level", [("DELETE", "level%201"), ("POST", {"labels": ["level 2"]})]),
+        ("unlabeled", [("DELETE", "level%201"), ("DELETE", "wocs")]),
+        ("conflicting-levels", [("DELETE", "level%201")]),
+        ("same", []),
+        ("ambiguous", []),
+        ("changed-pr", []),
+        ("api-error", []),
+        ("different-native-link", []),
+    ],
+)
+def test_wocs_labels_mirror_verified_issue_labels(case, expected):
+    api = Mock(repo="owner/repo")
+    candidate = {
+        **pull(42, "Fixes #7\nFixes #8" if case == "ambiguous" else "Fixes #7"),
+        "labels": [{"name": name} for name in ["documentation", "wocs", "level 1"]],
+    }
+    names = {
+        "unlabeled": ["level 2"],
+        "conflicting-levels": ["wocs", "level 2", "level 3"],
+        "same": ["wocs", "level 1"],
+    }.get(case, ["WOCS", "level 2"])
+    api.pr_issue_links.return_value = {
+        "pageInfo": {"hasNextPage": False},
+        "nodes": (
+            [{"number": 8, "repository": {"nameWithOwner": api.repo}}]
+            if case == "different-native-link"
+            else []
+        ),
+    }
+    results = {
+        "labels?per_page=100": [
+            {"name": name} for name in ["wocs", "level 1", "level 2", "level 3"]
+        ],
+        "issues/7": issue(alice, labels=names),
+        "pulls/42": {**candidate, "body": "Fixes #8"}
+        if case == "changed-pr"
+        else candidate,
+    }
+
+    def request(path, method="GET", body=None, **kwargs):
+        if method == "GET":
+            if path == "issues/7" and case == "api-error":
+                raise RuntimeError("Issue unavailable")
+            return results[path]
+        assert path.startswith("issues/42/labels")
+        return None
+
+    api.request.side_effect = request
+    MODULE["sync_wocs_labels"](api, [candidate])
+    assert [
+        (args[1], args[2] if len(args) == 3 else args[0].rsplit("/", 1)[-1])
+        for args, _ in api.request.call_args_list
+        if len(args) > 1
+    ] == expected
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_wocs_label_sync_is_opt_in(enabled):
+    api = Mock(repo="owner/repo")
+    api.request.side_effect = [
+        [],
+        [{"name": name} for name in ["wocs", "level 1", "level 2", "level 3"]],
+    ]
+    MODULE["run"](
+        api,
+        "eligibility",
+        "workflow_dispatch",
+        {},
+        datetime(2026, 1, 2, tzinfo=UTC),
+        wocs_enabled=enabled,
+    )
+    assert api.request.call_count == (2 if enabled else 1)
+
+
 @pytest.mark.parametrize("change", ["error", "exception", "assigned", "comment-failed"])
 def test_warning_stops_when_fresh_verification_or_comments_fail(change):
     api = Mock(repo="owner/repo")
