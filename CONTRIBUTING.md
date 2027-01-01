@@ -65,16 +65,19 @@ external tools. Include the commands you ran and their actual results.
 
 ## Claim an issue and open a PR
 
-- Comment `/assign` on an open, unassigned issue labeled `good first issue`
-  or `help wanted`. The bot confirms the claim or explains why it could not
-  claim the issue. Use `/unassign` to release only your own assignment.
+- Select **Contributor interest** when filing a bug or feature request. The
+  bot can assign you when the issue is open, unassigned, and labeled
+  `good first issue` or `help wanted`. Automatic assignment allows one
+  assignee per issue and up to three open issue assignments per contributor.
+  Ask a maintainer for a manual assignment. Use `/unassign` to release your
+  own assignment.
 - Open one PR per issue. Put `Fixes #NUMBER` on its own line in the PR body and
   keep the issue open until the PR lands. The eligibility warning explains
   missing references, missing assignments, and earlier eligible PRs.
 - During warning-only enforcement, the bot posts a warning comment on an open
   PR with a confirmed eligibility problem instead of closing it, posting a
-  commit status, or blocking merges. For an unassigned issue, comment `/assign`
-  on the issue and wait for confirmation. If someone else holds the assignment,
+  commit status, or blocking merges. For an unassigned issue, wait for
+  assignment confirmation or contact a maintainer. If someone else holds the assignment,
   coordinate with them or a maintainer. For a duplicate, continue in the PR
   linked by the bot. Ambiguous references and GitHub verification failures do
   not trigger a warning comment.
