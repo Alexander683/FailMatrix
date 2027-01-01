@@ -22,6 +22,54 @@ from failmatrix.classification import classify_log
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
+def test_runner_preamble_does_not_outrank_annotated_lint_failure():
+    log = (FIXTURES / "runner_lint_preamble.log").read_text(encoding="utf-8")
+    result = classify_log(log, "downloaded", "Run linter")
+    assert result.category == "lint"
+    assert result.message == "Undefined name 'missing_helper'."
+    assert result.failed_step == "Run linter"
+
+
+def test_runner_comment_is_ignored_but_runtime_rate_limit_is_kept():
+    preamble = "##[group]Run download\n# Retries HTTP 429\n##[endgroup]\n"
+    assert classify_log(preamble, "downloaded").message is None
+    result = classify_log(
+        preamble + "HTTP 429: Too Many Requests\n", "downloaded", "Run download"
+    )
+    assert result.category == "network"
+    assert result.message == "HTTP 429: Too Many Requests"
+
+
+def test_mypy_overload_and_assignment_are_distinct_diagnostics():
+    log = (FIXTURES / "mypy_call_overload.log").read_text(encoding="utf-8")
+    result = classify_log(log, "downloaded", "Typing Checks", include_additional=True)
+    assert result.category == "typecheck"
+    assert result.message and result.message.endswith("[call-overload]")
+    (other,) = result.additional_diagnoses
+    assert other.category == "typecheck"
+    assert other.message.endswith("[assignment]")
+    assert other.fingerprint != result.fingerprint
+
+
+def test_unsquashed_pull_request_is_a_repository_policy_failure():
+    result = classify_log(
+        "##[group]Run Check commit count\n"
+        'echo "::error::PR is not squashed ($COUNT commit(s), max allowed: 1)"\n'
+        "##[endgroup]\n"
+        "##[error]PR is not squashed (2 commit(s), max allowed: 1)\n",
+        "downloaded",
+    )
+    assert result.category == "repository_policy"
+    assert result.message == "PR is not squashed (2 commit(s), max allowed: 1)"
+
+
+def test_terminal_runner_rate_limit_ignores_retry_warning():
+    message = "Response status code does not indicate success: 429 (Too Many Requests)."
+    result = classify_log(f"##[warning]{message}\n##[error]{message}\n", "downloaded")
+    assert result.category == "network"
+    assert result.message == message
+
+
 def test_multiple_failures_keep_distinct_tests_exceptions_and_frames():
     log = (FIXTURES / "multiple_pytest_failures.log").read_text(encoding="utf-8")
     legacy = classify_log(log, "downloaded")
@@ -246,6 +294,83 @@ def test_classifies_supported_failure_categories(line, category):
     assert len(result.fingerprint) == 64
 
 
+@pytest.mark.parametrize(
+    ("category", "prefix", "message", "near_miss"),
+    [
+        (
+            "dependency",
+            "npm error code EUSAGE\n",
+            "npm error `npm ci` can only install packages when your package.json and "
+            "package-lock.json or npm-shrinkwrap.json are in sync.",
+            "npm error code EUSAGE\nnpm error Usage: npm ci\n"
+            "npm warn package-lock.json is from an older npm version",
+        ),
+        (
+            "dependency",
+            "CMake Error at CMakeLists.txt:18 (find_package):\n"
+            "  Check the CMAKE_PREFIX_PATH for this project.\n\n",
+            '  Could not find a package configuration file provided by "Protobuf"',
+            "CMake Warning at CMakeLists.txt:18 (find_package):\n"
+            '  Could not find a package configuration file provided by "Protobuf"\n'
+            "-- Continuing without Protobuf",
+        ),
+        (
+            "configuration",
+            "________ ERROR collecting tests/test_utils.py ________\n",
+            "import file mismatch:",
+            "________ ERROR collecting tests/test_utils.py ________\n"
+            '"import file mismatch:" is fixture text\n'
+            "!!!!!!!! Interrupted: 1 error during collection !!!!!!!!",
+        ),
+        (
+            "resource",
+            "",
+            "Failed to CreateArtifact: Artifact storage quota has been hit. "
+            "Unable to upload any new artifacts.",
+            "Artifact storage quota usage: 50%\n"
+            "Failed to CreateArtifact: Artifact name already exists.",
+        ),
+        (
+            "dependency",
+            "Collecting demo-dependency==1.2.3\n",
+            "ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE.",
+            "Successfully verified the hashes from the requirements file.",
+        ),
+    ],
+)
+@pytest.mark.parametrize("ansi", [False, True])
+def test_phase_13_patterns_respect_failure_context(
+    category, prefix, message, near_miss, ansi
+):
+    def log(text):
+        if not ansi:
+            return text
+        return "\n".join(f"\x1b[31m{line}\x1b[0m" for line in text.split("\n"))
+
+    result = classify_log(log(prefix + message), "downloaded")
+    assert result.category == category
+    assert result.message == message.strip()
+    assert result.primary_test_id is None
+    assert (
+        result.fingerprint == classify_log(prefix + message, "downloaded").fingerprint
+    )
+    assert classify_log(log(near_miss), "downloaded").category is None
+    warning = prefix + "##[warning]" + message.strip()
+    assert classify_log(log(warning), "downloaded").category is None
+
+
+def test_import_file_mismatch_cannot_inherit_a_previous_test_identity():
+    log = (
+        "______ test_previous ______\n"
+        "______ ERROR collecting tests/test_utils.py ______\n"
+        "import file mismatch:\n"
+    )
+    result = classify_log(log, "downloaded")
+    assert result.category == "configuration"
+    assert result.primary_test_id is None
+    assert classify_log("import file mismatch:", "downloaded").category is None
+
+
 CAPACITY = (
     "Failed to launch runner: failed to create fleet: no capacity for the instance "
     "types (InsufficientInstanceCapacity) (the full error is in the server logs)"
@@ -323,6 +448,34 @@ def test_custom_container_wrapper_preserves_lint_failure():
     assert result.message == "Lint failed!"
     assert result.failed_step == "Run linter"
     assert result.fingerprint == classify_log("Lint failed!", "downloaded").fingerprint
+
+
+@pytest.mark.parametrize(
+    "message", ["expected permission denied", "expected request timed out"]
+)
+def test_pytest_assertion_message_does_not_change_failure_category(message):
+    result = classify_log(
+        f"FAILED tests/test_auth.py::test_reject - AssertionError: {message}",
+        "downloaded",
+    )
+    assert result.category == "test"
+    assert result.primary_test_id == "tests/test_auth.py::test_reject"
+    assert result.exception_type == "AssertionError"
+    assert (
+        classify_log("PermissionError: permission denied", "downloaded").category
+        == "permission"
+    )
+
+
+@pytest.mark.parametrize(
+    "notice", ["##[notice]", "::notice::", "::notice file=out.py::"]
+)
+def test_actions_notices_are_not_failure_evidence(notice):
+    line = f"{notice}Connection refused in the negative-path test"
+    assert classify_log(line, "downloaded").category is None
+    result = classify_log(f"{line}\n::error::Connection refused", "downloaded")
+    assert result.category == "network"
+    assert result.message == "Connection refused"
 
 
 def test_custom_container_error_is_a_fallback():
@@ -828,29 +981,37 @@ def test_rustc_annotation_is_a_build_diagnostic(marker):
     assert classify_log(log, "downloaded").category == "build"
 
 
-def test_spaces_in_cargo_and_eslint_source_sites():
-    cargo = (
-        "---- tests::parse_empty stdout ----\n"
-        "thread 'tests::parse_empty' panicked at directory name/lib.rs:42:9:\n"
-        "assertion `left == right` failed\n"
+@pytest.mark.parametrize(
+    ("log", "category", "site"),
+    [
+        (
+            "---- tests::parse_empty stdout ----\n"
+            "thread 'tests::parse_empty' panicked at directory name/lib.rs:42:9:\n"
+            "assertion `left == right` failed\n",
+            "test",
+            "42:9",
+        ),
+        (
+            "./directory name/file.js\n"
+            "  10:5  error  bad value  @scope/plugin/no-undef\n",
+            "lint",
+            "10:5",
+        ),
+    ],
+    ids=["cargo", "eslint"],
+)
+def test_spaces_in_cargo_and_eslint_source_sites(log, category, site):
+    a = classify_log(log, "downloaded")
+    b = classify_log(log.replace(site, "43:1"), "downloaded")
+    assert a.category == category
+    assert a.message.removeprefix("./").startswith("directory name/")
+    assert a.fingerprint == b.fingerprint
+    assert (
+        a.fingerprint
+        != classify_log(
+            log.replace("directory name", "other directory"), "downloaded"
+        ).fingerprint
     )
-    eslint = (
-        "./directory name/file.js\n  10:5  error  bad value  @scope/plugin/no-undef\n"
-    )
-    for log, category in [(cargo, "test"), (eslint, "lint")]:
-        a = classify_log(log, "downloaded")
-        b = classify_log(
-            log.replace("42:9", "43:1").replace("10:5", "11:3"), "downloaded"
-        )
-        assert a.category == category
-        assert a.message.removeprefix("./").startswith("directory name/")
-        assert a.fingerprint == b.fingerprint
-        assert (
-            a.fingerprint
-            != classify_log(
-                log.replace("directory name", "other directory"), "downloaded"
-            ).fingerprint
-        )
 
 
 @pytest.mark.parametrize("control", ["::group::unrelated", "##[endgroup]"])
@@ -916,3 +1077,286 @@ def test_cargo_test_context_does_not_cross_boundary(boundary):
         "thread 'tests::parse_empty' panicked at src/lib.rs:42:9:\n"
     )
     assert classify_log(log, "downloaded").primary_test_id is None
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        "tests/test_cli.py::test_arg",
+        "tests/[v2]/test_cli.py::test_arg",
+        "tests/test_cli.py::test_arg[a]b]",
+        "tests/test_cli.py::test_arg[a b]",
+        "tests/test_cli.py::TestCLI::test_arg[a [b - c] d]",
+        "tests/test_cli.py::test_arg[a - b]",
+        "tests/test_cli.py::test_arg[case::one - two]",
+    ],
+)
+def test_pytest_summary_separates_node_from_diagnostic(node):
+    message = "AssertionError: bad - expected [x] instead"
+    result = classify_log(f"FAILED {node} - {message}", "downloaded")
+    assert result.primary_test_id == node
+    assert result.test_ids == (node,)
+    assert result.message == message
+    assert result.exception_type == "AssertionError"
+
+
+def test_pytest_section_matches_a_bracketed_path_and_literal_closing_bracket():
+    node = "tests/[v2]/test_cli.py::TestCLI::test_arg[a]b c]"
+    log = f"___ TestCLI.test_arg[a]b c] ___\nE   AssertionError: bad\nFAILED {node}"
+    result = classify_log(log, "downloaded")
+    assert result.primary_test_id == node
+    assert result.test_ids == (node,)
+
+
+def test_timed_pytest_error_without_a_diagnostic_preserves_the_parameter():
+    node = "test_cli.py::test_arg[one two]"
+    result = classify_log(f"ERROR [0.12s] {node}", "downloaded")
+    assert result.primary_test_id == node
+
+
+@pytest.mark.parametrize("suffix", ["[a - b", "[a [b]", "[a b] extra", " stray", "]"])
+def test_malformed_pytest_summary_does_not_guess_a_partial_id(suffix):
+    line = f"FAILED test_cli.py::test_arg{suffix} - AssertionError: bad"
+    result = classify_log(line, "downloaded")
+    assert result.primary_test_id is None
+    assert result.test_ids == ()
+
+
+def test_long_pytest_parameter_with_repeated_delimiters():
+    node = "test_cli.py::test_arg[" + "x - [y] " * 10_000 + "]"
+    result = classify_log(f"FAILED {node} - AssertionError: bad", "downloaded")
+    assert result.primary_test_id == node
+    assert result.message == "AssertionError: bad"
+
+
+def test_pytest_section_keeps_double_colons_inside_the_parameter():
+    node = "tests/test_cli.py::TestCLI::test_arg[x::y z]"
+    log = (
+        "___ TestCLI.test_arg[x::y z] ___\n"
+        "E   AssertionError: bad\n"
+        f"FAILED {node} - AssertionError: bad"
+    )
+    result = classify_log(log, "downloaded")
+    assert result.primary_test_id == node
+    assert result.test_ids == (node,)
+
+
+def test_consistent_failure_preserves_full_parameterized_path():
+    node = "test_cli.py::test_arg[a - b]"
+    log = f"FAILED {node} - AssertionError: bad\nFAILED CONSISTENTLY: tests/{node}"
+    result = classify_log(log, "downloaded")
+    assert result.primary_test_id == f"tests/{node}"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "packages/@scope/src/file.ts",
+        r".\packages\@scope\src\file.ts",
+        "/home/runner/work/org/repo/packages/@scope/src/file.ts",
+        r"D:\a\org\repo\packages\@scope\src\file.ts",
+    ],
+)
+def test_eslint_scoped_file_paths(path):
+    log = path + "\n  10:5  error  bad value  no-undef"
+    diagnosis = classify_log(log, "downloaded")
+    relative = "packages/@scope/src/file.ts\n  20:9  error  bad value  no-undef"
+    assert diagnosis.message == path + ":10:5: error bad value  no-undef"
+    assert diagnosis.fingerprint == classify_log(relative, "downloaded").fingerprint
+    assert (
+        diagnosis.fingerprint
+        != classify_log(relative.replace("@scope", "@other"), "downloaded").fingerprint
+    )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Parsing error: Unexpected token",
+        "Parsing error:  Unexpected token",
+        "Parsing error: Cannot read file 'tsconfig.json'.",
+    ],
+)
+def test_eslint_ruleless_parsing_diagnostics(message):
+    log = f"packages/@scope/src/file.ts\n  1:1  error  {message}"
+    result = classify_log(log, "downloaded")
+    assert result.category == "lint"
+    assert result.message == f"packages/@scope/src/file.ts:1:1: error {message}"
+    assert (
+        classify_log(log.replace("1:1", "2:3"), "downloaded").fingerprint
+        == result.fingerprint
+    )
+    assert classify_log(log.splitlines()[1], "downloaded").category == "lint"
+    assert (
+        classify_log(log.replace("  error  ", "  warning  "), "downloaded").category
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "missing rule",
+        "An arbitrary error without a rule",
+        "Parsing error:",
+        "Note: Parsing error: Unexpected token",
+    ],
+)
+def test_eslint_ruleless_near_misses_stay_unclassified(message):
+    log = f"src/file.ts\n  1:1  error  {message}"
+    assert classify_log(log, "downloaded").category is None
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "called `Option::unwrap()` on a `None` value",
+        "explicit panic",
+        "index out of bounds: the len is 1 but the index is 2",
+        "Error: unexpected operation",
+    ],
+)
+def test_cargo_non_assertion_payload_is_retained(detail):
+    prefix = (
+        "---- tests::panic stdout ----\n"
+        "thread 'tests::panic' panicked at src/lib.rs:2:3:\n"
+    )
+    log = prefix + detail
+    result = classify_log(log, "downloaded", include_additional=True)
+    assert result.category == "test"
+    assert result.primary_test_id == "tests::panic"
+    assert result.message == f"src/lib.rs:2:3: panic: {detail}"
+    assert not result.additional_diagnoses
+    assert (
+        result.fingerprint
+        != classify_log(prefix + "another failure", "downloaded").fingerprint
+    )
+    assert (
+        result.fingerprint
+        == classify_log(log.replace("2:3", "9:1"), "downloaded").fingerprint
+    )
+    decorated = "\n".join(
+        "2026-12-30T00:00:00Z \x1b[31m" + line + "\x1b[0m" for line in log.splitlines()
+    )
+    assert classify_log(decorated, "downloaded").fingerprint == result.fingerprint
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "",
+        "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+        "stack backtrace:",
+        "failures:",
+        "---- tests::another stdout ----",
+        "thread 'worker' panicked at src/lib.rs:9:2:",
+        "##[endgroup]",
+        "##[warning]unrelated",
+        "::group::another",
+        "::add-mask::synthetic-placeholder",
+        "::error file=src/lib.rs,line=1::separate diagnostic",
+        "::warning title=foo::unrelated",
+        "FAILED tests/test_foo.py::test_failure - AssertionError: x",
+        "Traceback (most recent call last):",
+        "running 4 tests",
+        "error: test failed, to rerun pass `--lib`",
+        "error: doctest failed, to rerun pass `--doc`",
+        "error: could not compile `crate` (lib)",
+        "test result: FAILED. 0 passed; 1 failed",
+        "error[E0425]: cannot find value",
+    ],
+)
+def test_cargo_empty_payload_does_not_capture_boundary(boundary):
+    prefix = (
+        "---- tests::panic stdout ----\n"
+        "thread 'tests::panic' panicked at src/lib.rs:2:3:\n"
+    )
+    logs = prefix + boundary
+    result = classify_log(logs, "downloaded", include_additional=True)
+    expected = classify_log(prefix, "downloaded")
+    if boundary.startswith("FAILED "):
+        assert result.message == "AssertionError: x"
+        assert any(
+            item.fingerprint == expected.fingerprint
+            for item in result.additional_diagnoses
+        )
+    else:
+        assert result.message == expected.message
+        assert result.fingerprint == expected.fingerprint
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "src/lib.rs - add (line 17)",
+        "src/lib.rs - Example::add (line 30)",
+        "src/lib.rs - <Widget as MyTrait>::f (line 37)",
+        "src/lib.rs - (line 42)",
+        "directory name/src/lib.rs - add (line 17)",
+    ],
+)
+def test_cargo_doctest_preserves_path_and_line_identity(header):
+    log = (
+        f"---- {header} stdout ----\n"
+        "Test executable failed (exit status: 101).\n\n"
+        "stderr:\n\n"
+        "thread 'main' (1234) panicked at src/lib.rs:5:6:\n"
+        "explicit panic\n"
+    )
+    diagnosis = classify_log(log, "downloaded")
+    assert diagnosis.category == "test"
+    assert diagnosis.primary_test_id == header
+    assert diagnosis.test_ids == (header,)
+    assert diagnosis.message == "src/lib.rs:5:6: panic: explicit panic"
+    assert (
+        diagnosis.fingerprint
+        != classify_log(
+            log.replace(header, header.replace("line ", "line 1")), "downloaded"
+        ).fingerprint
+    )
+    assert (
+        diagnosis.fingerprint
+        == classify_log(log.replace("5:6", "8:9"), "downloaded").fingerprint
+    )
+
+
+def test_cargo_doctest_does_not_accept_unrelated_worker_or_stale_main():
+    panic = "thread 'main' panicked at src/lib.rs:5:6:\nexplicit panic"
+    header = "---- src/lib.rs - add (line 17) stdout ----\n"
+    assert (
+        classify_log(header + "test result: ok\n" + panic, "downloaded").primary_test_id
+        is None
+    )
+    assert (
+        classify_log(
+            header + panic.replace("'main'", "'worker'"), "downloaded"
+        ).primary_test_id
+        is None
+    )
+    assert (
+        classify_log(
+            "---- not a doctest (line 17) stdout ----\n" + panic, "downloaded"
+        ).primary_test_id
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "---- unsupported doctest stdout ----",
+        "---- src/lib.rs - bad (line xyz) stdout ----",
+        "---- another_test stdout ----",
+    ],
+)
+def test_cargo_new_stdout_heading_clears_previous_doctest_context(heading):
+    original = "---- src/lib.rs - add (line 17) stdout ----\n"
+    panic = "thread 'main' panicked at src/lib.rs:5:6:\nexplicit panic"
+    diagnosis = classify_log(original + heading + "\n" + panic, "downloaded")
+    assert diagnosis.primary_test_id is None
+    assert diagnosis.category != "test"
+
+
+def test_cargo_doctest_long_malformed_label_does_not_backtrack():
+    log = "---- " + "src/lib.rs - " * 10000 + "impl Trait (line x) stdout ----"
+    assert classify_log(log, "downloaded").category is None

@@ -24,7 +24,13 @@ from functools import cache
 from typing import Any
 
 from failmatrix.classification import Classification, Diagnosis
-from failmatrix.comparison import MAX_OBSERVATIONS, LinkedAttempt, Observation, Revision
+from failmatrix.comparison import (
+    COMPARABLE_FAILURES,
+    MAX_OBSERVATIONS,
+    LinkedAttempt,
+    Observation,
+    Revision,
+)
 from failmatrix.github import (
     FAILED,
     MAX_TOTAL_LOG_BYTES,
@@ -166,6 +172,7 @@ def collect(
     redactor: Redactor,
     *,
     save: bool,
+    save_errors: list[str] | None = None,
 ) -> tuple[list[Revision], list[Observation], list[str]]:
     pending = []
     notes: list[str] = []
@@ -359,11 +366,11 @@ def collect(
                             for step in named
                             if step["name"] == diagnosis.failed_step
                         ]
+                        # The diagnosis cap does not invalidate an exact step match.
                         if (
                             len(matches) == 1
-                            and matches[0]["conclusion"] == "failure"
+                            and matches[0]["conclusion"] in COMPARABLE_FAILURES
                             and diagnosis.fingerprint
-                            and not classification.diagnoses_limited
                         ):
                             steps[job_id, diagnosis.fingerprint] = matches[0]["number"]
                 signatures = summary.signatures or ((None, None),)
@@ -447,5 +454,8 @@ def collect(
                     comparison=(revision, item.links),
                 )
             except HistoryError as error:
-                notes.append(f"PR #{revision.number}: History save failed. {error}")
+                message = f"PR #{revision.number}: History save failed. {error}"
+                notes.append(message)
+                if save_errors is not None:
+                    save_errors.append(message)
     return revisions, observations, notes

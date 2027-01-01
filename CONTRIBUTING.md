@@ -2,9 +2,14 @@
 
 Use Python 3.11 or later and uv. Make changes on a feature branch. Keep pull requests focused on the current phase in the [roadmap](docs/ROADMAP.md) and include tests for changed behavior.
 
-From a checkout, install the locked development dependencies, then run the installed CLI entry point and checks:
+Clone the repository and install the locked development dependencies. In
+VS Code with Dev Containers, **Reopen in Container** uses Python 3.11 and
+runs `uv sync --locked --python 3.11` during setup. Local development uses
+the same uv commands.
 
 ```sh
+git clone https://github.com/Mohit-25-tech/FailMatrix.git
+cd FailMatrix
 uv sync --locked
 uv run --locked failmatrix --version
 uv run --locked failmatrix --help
@@ -14,7 +19,25 @@ uv run --locked pytest
 uv build
 ```
 
-For a focused diagnostic example, run `uv run --locked pytest tests/test_end_to_end.py`. The fixture uses mocked HTTP responses, so it needs no GitHub token. Keep API access in the GitHub adapter, diagnostic rules independent of rendering, and reports honest about missing evidence. Include the commands and results in your pull request.
+### Offline demo and tests
+
+After setup, use `uv run --locked --offline python benchmarks/demo_report.py`
+to print a CI report using synthetic job logs. The demo and test suite run
+offline with no accounts or API keys required. Use
+`uv run --locked --offline pytest tests/test_end_to_end.py` to exercise
+the mocked GitHub pipeline.
+
+### Environment variables
+
+| Variable | Use |
+| --- | --- |
+| `GH_TOKEN` / `GITHUB_TOKEN` | Optional live GitHub credentials, tried in that order before the GitHub CLI session. Use repository-scoped read permissions. |
+| `LOCALAPPDATA` | Overrides the default history data directory root on Windows. |
+| `XDG_DATA_HOME` | Overrides the default history data directory root on Linux. |
+
+FailMatrix reads the process environment. Set credentials through your shell
+or use `gh auth login`. Keep API access in the GitHub adapter, diagnostic rules
+independent of rendering, and reports honest about missing evidence.
 
 ## Good first contributions
 
@@ -25,9 +48,65 @@ These are small areas to investigate, subject to a focused issue and tests:
 - Improve wording for one confusing diagnostic next step using an existing report fixture, without changing its verdict.
 - Clarify a documentation example or command after reproducing it locally.
 
-Start with a [bug report](.github/ISSUE_TEMPLATE/bug_report.md) or [feature request](.github/ISSUE_TEMPLATE/feature_request.md) describing the exact case. Read the [code of conduct](CODE_OF_CONDUCT.md) before participating.
+Check for an existing issue or PR before starting. Leave a comment describing
+the part you want to take on when work might overlap. Use the [issue chooser](https://github.com/Mohit-25-tech/FailMatrix/issues/new/choose)
+to report a bug, request a feature, or propose a contributor task. Read the
+[code of conduct](CODE_OF_CONDUCT.md) and see [governance](GOVERNANCE.md)
+for ways to take on more responsibility.
 
 Use synthetic or sanitized fixtures. Remove credentials and private CI data from issues and pull requests. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+
+## AI contribution policy
+
+AI tools are optional. Review and understand every submitted change, verify
+claims and test results yourself, and disclose substantial generated code or
+analysis in the PR. Keep secrets, private logs, and contributor data out of
+external tools. Include the commands you ran and their actual results.
+
+## Claim an issue and open a PR
+
+- Select **Contributor interest** when filing a bug or feature request. The
+  bot can assign you when the issue is open, unassigned, and labeled
+  `good first issue` or `help wanted`. Automatic assignment allows one
+  assignee per issue and up to three open issue assignments per contributor.
+  Ask a maintainer for a manual assignment. Use `/unassign` to release your
+  own assignment. Bot-managed assignments expire 168 hours after GitHub records
+  the assignment. The bot sends one reminder starting on day five. Open a linked
+  PR before the deadline to protect your assignment. Drafts count. The hourly
+  scanner releases expired assignments without a qualifying PR and posts a
+  notice. Maintainers manage manual assignments.
+- Open one PR per issue. Put `Fixes #NUMBER` on its own line in the PR body and
+  keep the issue open until the PR lands. The eligibility warning explains
+  missing references, missing assignments, and earlier eligible PRs.
+- Wait for assignment before opening a PR. For duplicates, continue in the PR
+  linked by the bot. After rollout, the bot comments before closing a newly
+  created external PR with a verified eligibility violation. Resolve the
+  reason in the comment and reopen the PR. Ambiguous or unverifiable cases
+  stay open and may receive a warning.
+- To activate closure after approving deployment, a maintainer sets the
+  repository Actions variable `CONTRIBUTOR_GOVERNANCE_CUTOFF` to the actual
+  rollout timestamp in UTC (`YYYY-MM-DDTHH:MM:SSZ`). PRs created before
+  that cutoff remain warning-only on pushes and reopenings. An unset, invalid,
+  or future cutoff keeps all PRs warning-only.
+- WOCS assignments count toward the same three-issue cap and follow the same
+  deadline. Maintainers mark participating issues with `wocs` and one of
+  `level 1`, `level 2` or `level 3`. The bot mirrors these labels to open PRs
+  with one explicit same-repository issue link. It copies a difficulty only
+  when the issue has exactly one level. Maintainers should update the issue
+  to correct its PR labels.
+- After official WOCS acceptance, a maintainer creates those four repository
+  labels and sets the Actions variable `CONTRIBUTOR_WOCS_ENABLED` to `true`.
+  This enables label synchronization independently of the PR closure cutoff.
+- If the change needs an exception, ask the repository owner or a maintainer
+  with admin or maintain access. They can comment
+  `/eligibility-exception REASON` on the PR and revoke it with
+  `/eligibility-normal`. Exceptions cover eligibility only.
+- First-time PR authors receive a welcome. Merged PRs use the existing
+  thank-you workflow. External fork CI still needs maintainer approval for
+  each updated commit.
+
+See [CI approval and eligibility setup](docs/CI_APPROVAL.md) for activation
+and required checks.
 
 ## CI and required merge checks
 

@@ -44,6 +44,40 @@ gh api repos/Mohit-25-tech/FailMatrix/actions/permissions/fork-pr-contributor-ap
 | **OpenSSF Scorecard** | `push` to `main`, schedule, manual | N/A | Automatic |
 | **Dependency audit** (`osv-scanner`, advisory) | schedule, manual | N/A | N/A |
 
+The [PR welcome](../.github/workflows/pr-welcome.yml) and
+[path labeler](../.github/workflows/pr-labels.yml) use only GitHub metadata.
+Each needs a maintainer-approved Actions event policy explicitly allowing
+`pull_request_target` for its workflow path on the default branch. Follow
+[GitHub's guidance](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)
+and scope the exception to the workflow files that need it. The labeler applies existing
+labels only. `documentation` is available, and `area: tests`, `area: ci`, and
+`area: history` are optional labels.
+
+## Activate contributor eligibility
+
+1. Approve an Actions event policy for `.github/workflows/contributor-management.yml`
+   scoped to `pull_request_target`. The jobs check out only trusted `main`
+   with credential persistence disabled.
+2. Keep `CONTRIBUTOR_GOVERNANCE_CUTOFF` unset when verifying warnings. Use a
+   disposable PR in a test repository to verify the rollout before enabling
+   closure on this repository.
+3. Keep `contributor-eligibility` out of the `Protect main` required status
+   checks during warning-only enforcement. Retain all nine required checks,
+   CodeQL rules, and the fork approval policy.
+
+The workflow does not publish a `contributor-eligibility` status or provide a
+required merge check. With the cutoff unset, eligibility is warning-only.
+After maintainer approval, setting the cutoff to the rollout time in UTC
+allows closure of verified ineligible external PRs created at or after that
+time. Earlier PRs stay warning-only on pushes and reopenings. WOCS label sync
+uses its own `CONTRIBUTOR_WOCS_ENABLED` variable. Previously published
+`contributor-eligibility` commit statuses may remain visible on older commit
+SHAs until a new commit is pushed. Check issue assignment before approving
+external fork CI or merging. The bot requests neither approval nor merge. PR
+changes, assignment changes, and maintainer commands re-evaluate open PRs; the
+scheduled run and workflow dispatch reconcile missed events. The automation
+serializes its own changes, while concurrent manual edits remain possible.
+
 ## Maintainer approval checklist
 
 When an external fork PR opens or receives a new commit (`synchronize`):

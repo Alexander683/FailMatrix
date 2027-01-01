@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import json
+import re
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -21,6 +22,7 @@ from dataclasses import replace
 import pytest
 from typer.testing import CliRunner
 
+from failmatrix import flaky
 from failmatrix.cli import app
 from failmatrix.flaky import detect
 from failmatrix.history import storage
@@ -102,6 +104,26 @@ def evaluate(store, **filters):
         return detect(rows)
 
 
+@pytest.mark.parametrize("name", ["GH_TOKEN", "GITHUB_TOKEN"])
+def test_manifest_ignores_blank_tokens(tmp_path, monkeypatch, name):
+    other = "GITHUB_TOKEN" if name == "GH_TOKEN" else "GH_TOKEN"
+    monkeypatch.delenv(other, raising=False)
+    monkeypatch.setenv(name, " ")
+    data = payload(attempt(1, "success"), "passed", test="test_api.py::test_case[a b]")
+    manifest(tmp_path, data)
+
+
+@pytest.mark.parametrize("name", ["GH_TOKEN", "GITHUB_TOKEN"])
+def test_manifest_rejects_trimmed_token(tmp_path, monkeypatch, name):
+    other = "GITHUB_TOKEN" if name == "GH_TOKEN" else "GH_TOKEN"
+    monkeypatch.delenv(other, raising=False)
+    monkeypatch.setenv(name, "  fixture-value\n")
+    data = payload(attempt(1, "success"), "passed")
+    data["context"]["selector"] = "pytest -k fixture-value"
+    with pytest.raises(HistoryError, match="invalid or sensitive text"):
+        manifest(tmp_path, data)
+
+
 def test_confidence_is_deterministic_and_duplicates_do_not_inflate_it(tmp_path):
     store = SQLiteStore(tmp_path / "history.db")
     states = ["failure", "success", "failure", "success"]
@@ -123,7 +145,7 @@ def test_confidence_is_deterministic_and_duplicates_do_not_inflate_it(tmp_path):
         until=DATE + 5,
     )
     assert (result["verified_passes"], result["verified_failures"]) == (2, 2)
-    assert result["confidence"] == "high"
+    assert result["confidence"] == "moderate"
     assert result["verdict"] == "suspected_flaky"
     assert result["failure_frequency"] == 0.5
     assert result["evidence"][1]["attempt_url"].endswith("/runs/100/attempts/2")
@@ -132,6 +154,64 @@ def test_confidence_is_deterministic_and_duplicates_do_not_inflate_it(tmp_path):
     assert len(evaluate(store, until=DATE + 2)[0]["evidence"]) == 1
     assert not evaluate(store, test_id=TEST.replace("express", "standard"))
     assert not evaluate(store, workflow="other.yml")
+
+
+def test_two_independent_runs_with_transitions_give_high_confidence(tmp_path):
+    store = SQLiteStore(tmp_path / "history.db")
+    for run in (100, 101):
+        failed = attempt(1, "failure", run=run)
+        passed = attempt(2, "success", run=run)
+        store.save(REPO, [failed, passed])
+        for record, outcome in ((failed, "failed"), (passed, "passed")):
+            result = manifest(tmp_path, payload(record, outcome))
+            store.import_test_results(result)
+            store.import_test_results(result)
+    (result,) = evaluate(store)
+    assert result["verdict"] == "suspected_flaky"
+    assert result["confidence"] == "high"
+    assert (result["verified_passes"], result["verified_failures"]) == (2, 2)
+    assert "across 2 distinct runs" in result["explanation"]
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_prune_keeps_retained_reports_ambiguous(tmp_path, abort):
+    store = SQLiteStore(tmp_path / "history.db")
+    failed = attempt(1, "failure")
+    old_sibling = replace(failed.jobs[0], github_id=999, started_at=DATE - 1)
+    unrelated = replace(failed.jobs[0], github_id=998, name="lint")
+    failed = replace(failed, jobs=(*failed.jobs, old_sibling, unrelated))
+    passed = attempt(2, "success")
+    store.save(REPO, [failed, passed])
+    for record, outcome in (
+        (failed, "failed"),
+        (passed, "passed"),
+        (replace(failed, jobs=(unrelated,)), "passed"),
+    ):
+        store.import_test_results(manifest(tmp_path, payload(record, outcome)))
+
+    before = store.path.read_bytes()
+    assert store.prune(DATE, dry_run=True)["jobs"] == 1
+    assert store.path.read_bytes() == before
+    if abort:
+        with closing(sqlite3.connect(store.path)) as db:
+            db.execute(
+                "CREATE TRIGGER block_prune BEFORE DELETE ON jobs "
+                "BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+            )
+        with pytest.raises(HistoryError):
+            store.prune(DATE, dry_run=False)
+    else:
+        assert store.prune(DATE, dry_run=False)["jobs"] == 1
+
+    with store.test_results() as observations:
+        rows = {row["job_id"]: dict(row) for row in observations}
+    retained = rows[failed.jobs[0].github_id]
+    assert retained["context_conflict"] == int(not abort)
+    assert retained["job_name_count"] == (2 if abort else 1)
+    assert not rows[unrelated.github_id]["context_conflict"]
+    assert not rows[passed.jobs[0].github_id]["context_conflict"]
+    assert retained["outcome"] == "failed"
+    assert {item["verdict"] for item in evaluate(store)} == {"insufficient_evidence"}
 
 
 @pytest.mark.parametrize(
@@ -221,6 +301,85 @@ def test_conflicting_imports_remain_excluded(tmp_path, reason):
             assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize(
+    "first_complete,second_complete",
+    [(True, True), (True, False), (False, True), (False, False)],
+)
+def test_reimport_preserves_incomplete_reports(
+    tmp_path, first_complete, second_complete
+):
+    path = tmp_path / "history.db"
+    store = SQLiteStore(path)
+    record = attempt(1, "success")
+    store.save(REPO, [record])
+    data = payload(record, "passed")
+    data["complete"] = first_complete
+    store.import_test_results(manifest(tmp_path, data))
+    data["complete"] = second_complete
+    store.import_test_results(manifest(tmp_path, data))
+    expected = int(first_complete and second_complete)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT complete FROM test_reports").fetchall() == [
+            (expected,)
+        ]
+        assert db.execute("SELECT outcome FROM test_outcomes").fetchall() == [
+            ("passed",)
+        ]
+
+    data["complete"] = True
+    store.import_test_results(manifest(tmp_path, data))
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT complete FROM test_reports").fetchall() == [
+            (expected,)
+        ]
+        assert db.execute("SELECT outcome FROM test_outcomes").fetchall() == [
+            ("passed",)
+        ]
+
+
+def test_incomplete_conflicting_reimport_remains_ambiguous(tmp_path):
+    path = tmp_path / "history.db"
+    store = SQLiteStore(path)
+    record = attempt(1, "success")
+    store.save(REPO, [record])
+    data = payload(record, "passed")
+    data["complete"] = True
+    original = manifest(tmp_path, data)
+    store.import_test_results(original)
+    data["complete"] = False
+    data["results"][0]["outcome"] = "failed"
+    store.import_test_results(manifest(tmp_path, data))
+    store.import_test_results(original)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT complete FROM test_reports").fetchall() == [(0,)]
+        assert db.execute("SELECT outcome FROM test_outcomes").fetchall() == [
+            ("ambiguous",)
+        ]
+    (result,) = evaluate(store)
+    assert result["verified_failures"] == result["verified_passes"] == 0
+    assert result["excluded"]
+
+
+@pytest.mark.parametrize("step_number", [2, 999999])
+def test_import_rejects_unverifiable_step_configuration(tmp_path, step_number):
+    path = tmp_path / "history.db"
+    store = SQLiteStore(path)
+    record = attempt(1, "success")
+    job = replace(record.jobs[0], configuration=None)
+    record = replace(record, jobs=(job,))
+    store.save(REPO, [record])
+    data = payload(record, "passed")
+    data["step_number"] = step_number
+    with pytest.raises(
+        HistoryError,
+        match=r"^Saved job configuration is unavailable; step cannot be verified\.$",
+    ):
+        store.import_test_results(manifest(tmp_path, data))
+    with closing(sqlite3.connect(path)) as db:
+        for table in ("test_reports", "test_outcomes"):
+            assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+
+
 def test_manifest_bounds_validation_and_sensitive_text(tmp_path, monkeypatch):
     path = tmp_path / "results.json"
     path.write_bytes(b" " * (1024 * 1024 + 1))
@@ -288,3 +447,242 @@ def test_legacy_database_and_offline_cli(tmp_path, monkeypatch):
     )
     text = runner.invoke(app, ["flaky", "--db", str(path)])
     assert "1 failed / 1 explicit outcomes" in text.stdout
+
+
+@pytest.fixture
+def flaky_store(tmp_path):
+    store = SQLiteStore(tmp_path / "history.db")
+    record = attempt(1, "failure")
+    store.save(REPO, [record])
+    store.import_test_results(manifest(tmp_path, payload(record, "failed")))
+    return store
+
+
+def test_flaky_markdown_preserves_literal_test_identity_and_links_job(flaky_store):
+    result = CliRunner().invoke(
+        app, ["flaky", "--db", str(flaky_store.path), "--format", "markdown"]
+    )
+    assert result.exit_code == 0, result.output
+    assert f"`{TEST}`" in result.stdout
+    assert (
+        "[Job 201](https://github.com/org/repo/actions/runs/100/job/201)"
+        in result.stdout
+    )
+
+
+def run_flaky_for_test(tmp_path, test_id, output_format):
+    store = SQLiteStore(tmp_path / "history.db")
+    record = attempt(1, "failure")
+    store.save(REPO, [record])
+    data = payload(record, "failed", test=test_id)
+    store.import_test_results(manifest(tmp_path, data))
+    args = ["flaky", "--db", str(store.path), "--format", output_format]
+    result = CliRunner().invoke(app, [*args, "--test", test_id])
+    assert result.exit_code == 0, result.output
+    return result.stdout
+
+
+@pytest.mark.parametrize(
+    ("parameter", "min_delimiter"),
+    [("visit www.example.org", 1), ("use `one` or ``two`` at www.example.org", 3)],
+)
+def test_flaky_markdown_keeps_domains_literal(tmp_path, parameter, min_delimiter):
+    test_id = f"suite.py::test[{parameter}]"
+    stdout = run_flaky_for_test(tmp_path, test_id, "markdown")
+    # A matching pair of longer backtick runs keeps the whole ID in one code span.
+    delimiter = rf"(?<!`)(`{{{min_delimiter},}})"
+    assert re.search(delimiter + r" ?" + re.escape(test_id) + r" ?\1(?!`)", stdout)
+
+
+@pytest.mark.parametrize("output_format", ["terminal", "markdown"])
+def test_flaky_preserves_repeated_spaces_in_test_parameter(tmp_path, output_format):
+    test_id = "suite.py::test[express  delivery]"
+    stdout = run_flaky_for_test(tmp_path, test_id, output_format)
+    assert "express  delivery" in stdout
+
+
+@pytest.mark.parametrize("output_format", ["terminal", "markdown"])
+def test_flaky_omits_unsafe_urls_and_normalizes_labels(
+    flaky_store, monkeypatch, output_format
+):
+    (item,) = evaluate(flaky_store)
+    item["test_id"] = "suite\r\n\t  case"
+    unsafe_urls = ["https://example.org/job/201", "https://github.com/org/../job/202"]
+    sample = item["evidence"][0]
+    item["evidence"] = [
+        dict(sample, job_url=unsafe_urls[0]),
+        dict(sample, job_id=202, attempt=2, outcome="passed", job_url=unsafe_urls[1]),
+    ]
+    monkeypatch.setattr("failmatrix.flaky_cli.detect", lambda rows: [item])
+
+    result = CliRunner().invoke(
+        app, ["flaky", "--db", str(flaky_store.path), "--format", output_format]
+    )
+    assert result.exit_code == 0, result.output
+    for url in unsafe_urls:
+        assert url not in result.stdout
+    assert "suite case" in result.stdout
+    lines = result.stdout.splitlines()
+    prefix = "- " if output_format == "markdown" else "  "
+    assert f"{prefix}failed: Job 201 (attempt 1)" in lines
+    assert f"{prefix}passed: Job 202 (attempt 2)" in lines
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (["--format", "xml"], "Use terminal, markdown, or json."),
+        (
+            ["--since", "2026-01-03", "--until", "2026-01-02"],
+            "--until must follow --since",
+        ),
+        (
+            ["--since", "2026-01-02", "--until", "2026-01-02"],
+            "--until must follow --since",
+        ),
+    ],
+)
+def test_flaky_rejects_invalid_options(tmp_path, options, message):
+    result = CliRunner().invoke(
+        app, ["flaky", "--db", str(tmp_path / "history.db"), *options]
+    )
+    assert result.exit_code == 2
+    plain_stderr = re.sub(r"\x1b\[[0-9;]*m", "", result.stderr)
+    assert message in plain_stderr
+
+
+@pytest.mark.parametrize("schema_one", [False, True], ids=["uninitialized", "schema-1"])
+def test_flaky_requires_initialized_test_result_schema(
+    tmp_path, monkeypatch, schema_one
+):
+    path = tmp_path / "history.db"
+    if schema_one:
+        with monkeypatch.context() as patch:
+            patch.setattr(storage, "_MIGRATIONS", storage._MIGRATIONS[:1])
+            SQLiteStore(path).initialize()
+    result = CliRunner().invoke(app, ["flaky", "--db", str(path)])
+    assert result.exit_code == 1
+    assert "history init" in result.stderr
+
+
+@pytest.mark.parametrize("output_format", ["terminal", "markdown", "json"])
+def test_flaky_empty_results(tmp_path, output_format):
+    path = tmp_path / "history.db"
+    SQLiteStore(path).initialize()
+    result = CliRunner().invoke(
+        app, ["flaky", "--db", str(path), "--format", output_format]
+    )
+    assert result.exit_code == 0, result.output
+    if output_format == "json":
+        report = json.loads(result.stdout)
+        assert report["schema_version"] == 1
+        assert report["results"] == []
+    else:
+        assert "No imported test outcomes match these filters." in result.stdout
+
+
+def observation(**overrides):
+    """One test outcome row as ``SQLiteStore.test_results`` yields it."""
+    row = {
+        "repository_id": REPO.github_id,
+        "repository": REPO.slug,
+        "workflow_id": 10,
+        "workflow_path": ".github/workflows/test.yml",
+        "head_sha": SHA,
+        "test_id": TEST,
+        "run_id": 100,
+        "attempt": 1,
+        "job_id": 201,
+        "step_number": 2,
+        "outcome": "failed",
+        "context_conflict": 0,
+        "attempt_status": "completed",
+        "attempt_conclusion": "failure",
+        "job_status": "completed",
+        "job_conclusion": "failure",
+        "job_name_count": 1,
+        "event": "push",
+        "job_name": "tests (3.11)",
+        "configuration": json.dumps(
+            {
+                "group": 1,
+                "labels": ["ubuntu-latest"],
+                "steps": [[1, "Checkout", "success"], [2, "pytest", "failure"]],
+            }
+        ),
+        "referenced_workflows": "[]",
+        "started_at": DATE,
+        "context_digest": "c" * 64,
+        "report_id": 1,
+        "complete": 0,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_ambiguous_job_names_are_excluded():
+    rows = [
+        observation(job_name_count=2),
+        observation(
+            job_name_count=2, report_id=2, job_id=202, attempt=2, outcome="passed"
+        ),
+    ]
+    (result,) = detect(rows)
+    assert result["excluded"] == {"ambiguous job name": 2}
+    assert result["verified_passes"] == result["verified_failures"] == 0
+    assert result["failure_frequency"] is None
+    assert result["verdict"] == "insufficient_evidence"
+    assert result["evidence"] == []
+
+
+@pytest.mark.parametrize("prior_result", ["failure", "cancelled"])
+def test_non_comparable_prior_step_outcomes_are_excluded(prior_result):
+    steps = [[1, "Checkout", prior_result], [2, "pytest", "failure"]]
+    row = observation(
+        configuration=json.dumps(
+            {"group": 1, "labels": ["ubuntu-latest"], "steps": steps}
+        )
+    )
+    (result,) = detect([row])
+    assert result["excluded"] == {"test step did not execute in a comparable setup": 1}
+    assert result["verified_passes"] == result["verified_failures"] == 0
+    assert result["failure_frequency"] is None
+    assert result["verdict"] == "insufficient_evidence"
+    assert result["evidence"] == []
+
+
+@pytest.mark.parametrize(
+    "configuration",
+    ["{not json", json.dumps({"group": 1, "labels": []})],
+    ids=["malformed-json", "missing-steps"],
+)
+def test_invalid_saved_configuration_is_excluded(configuration):
+    (result,) = detect([observation(configuration=configuration)])
+    assert result["excluded"] == {"invalid saved execution metadata": 1}
+    assert result["verified_passes"] == result["verified_failures"] == 0
+    assert result["failure_frequency"] is None
+    assert result["verdict"] == "insufficient_evidence"
+    assert result["evidence"] == []
+
+
+def test_observation_limit_raises_history_error(monkeypatch):
+    monkeypatch.setattr(flaky, "_MAX_OBSERVATIONS", 1)
+    rows = [
+        observation(),
+        observation(report_id=2, test_id="tests/test_cart.py::test_remove"),
+    ]
+    with pytest.raises(HistoryError, match="Too many test observations"):
+        detect(rows)
+
+
+def test_duplicate_samples_in_one_attempt_are_excluded():
+    rows = [
+        observation(job_id=201, outcome="failed"),
+        observation(report_id=2, job_id=202, outcome="passed"),
+    ]
+    (result,) = detect(rows)
+    assert result["excluded"] == {"ambiguous samples in one attempt": 2}
+    assert result["verified_passes"] == result["verified_failures"] == 0
+    assert result["failure_frequency"] is None
+    assert result["verdict"] == "insufficient_evidence"
+    assert result["evidence"] == []

@@ -100,6 +100,8 @@ def _steps(job: Job) -> list[tuple[int, str, str]]:
         for step in steps
     ):
         return []
+    if len({step["number"] for step in steps}) != len(steps):
+        return []
     return [(step["number"], step["name"], step["conclusion"]) for step in steps]
 
 
@@ -340,25 +342,26 @@ def attribute_failures(
         result = classify_job(
             replace(job, log=api.log_text(raw, status), log_status=status)
         )
-        if (
-            result.evidence_status != "downloaded"
-            or result.category in {None, "unknown"}
-            or any(
-                REDACTED in value
-                for value in (
-                    result.message or "",
-                    result.primary_test_id or "",
-                    result.exception_type or "",
-                    *result.stack_trace,
-                )
-            )
-        ):
+        if result.evidence_status != "downloaded":
             reason = (
                 f"Baseline log evidence is insufficient ({result.evidence_status})."
             )
-            return None, None, " ".join([reason, *notes])
-        excerpt = result.message[:600] if result.message else None
-        return result.fingerprint, excerpt, None
+        elif any(
+            REDACTED in value
+            for value in (
+                result.message or "",
+                result.primary_test_id or "",
+                result.exception_type or "",
+                *result.stack_trace,
+            )
+        ):
+            reason = "Baseline failure evidence was redacted and cannot be compared."
+        elif result.category in {None, "unknown"}:
+            reason = "Baseline log did not contain a classifiable failure."
+        else:
+            excerpt = result.message[:600] if result.message else None
+            return result.fingerprint, excerpt, None
+        return None, None, " ".join([reason, *notes])
 
     def reference(
         run: Run,
@@ -407,6 +410,15 @@ def attribute_failures(
                 for item in attempt.jobs
                 if item.metadata["id"] == occurrence.job_id
             )
+            if not attempt.inventory_complete:
+                reasons.add("The PR attempt job listing is incomplete.")
+                all_pass = False
+                continue
+            name = job.metadata.get("name")
+            if sum(item.metadata.get("name") == name for item in attempt.jobs) > 1:
+                reasons.add("The PR job name is ambiguous within its attempt.")
+                all_pass = False
+                continue
             source = _pr_execution_sha(evidence, run, sha)
             pr = evidence.pull_request or {}
             merge = pr.get("merge_commit_sha")
@@ -439,6 +451,7 @@ def attribute_failures(
                 if (
                     not _executed_test_failure(job, group)
                     or rerun.number <= attempt.number
+                    or not rerun.inventory_complete
                     or not _same_attempt_configuration(attempt, rerun)
                     or _pr_execution_sha(evidence, Run(rerun.metadata, []), sha)
                     != source

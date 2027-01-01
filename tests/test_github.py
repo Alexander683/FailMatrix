@@ -163,6 +163,113 @@ def test_attempts_paginate_jobs_and_collect_only_completed_failures():
     assert "incomplete" in evidence.notes[0]
 
 
+@pytest.mark.parametrize("limit", ["request budget", "collection time limit"])
+def test_shared_limit_stops_scheduling_attempts_and_preserves_results(
+    monkeypatch, limit
+):
+    now = 0.0
+    scheduled = []
+    monkeypatch.setattr(github, "COLLECTION_SECONDS", 5)
+    monkeypatch.setattr(github.time, "monotonic", lambda: now)
+
+    def handler(request):
+        nonlocal now
+        path = request.url.path
+        if path.endswith("/runs/10"):
+            return response(run(attempts=5))
+        if path.endswith("/attempts/1"):
+            return response(run())
+        assert path.endswith("/attempts/1/jobs")
+        if limit == "collection time limit":
+            now = 5.0
+        return response({"jobs": [job(20, "success")]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        client = GitHubClient(
+            http, request_budget=3 if limit == "request budget" else None
+        )
+        send = client._send
+
+        def record(url, headers):
+            scheduled.append(url.path.removeprefix(f"{ROOT}/actions/runs/10"))
+            return send(url, headers)
+
+        monkeypatch.setattr(client, "_send", record)
+        evidence = client.collect(Target("org/repo", "run", 10))
+
+    # Count calls to the adapter as well as the requests that reach the transport:
+    # the transport was already quiet after exhaustion.
+    assert scheduled == ["", "/attempts/1", "/attempts/1/jobs"]
+    assert [attempt.number for attempt in evidence.runs[0].attempts] == [1]
+    assert evidence.runs[0].attempts[0].jobs[0].metadata["id"] == 20
+    assert len(evidence.notes) == 1
+    assert limit in evidence.notes[0] and "omitted" in evidence.notes[0]
+
+
+def test_exhaustion_between_job_pages_keeps_the_jobs_already_listed():
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/runs/10"):
+            return response(run(attempts=3))
+        if path.endswith("/attempts/1"):
+            return response(run())
+        assert path.endswith("/attempts/1/jobs") and "page" not in request.url.params
+        return response(
+            {"jobs": [job(20), job(21, "success")]},
+            headers={"Link": '<?page=2>; rel="next"'},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        evidence = GitHubClient(http, request_budget=3).collect(
+            Target("org/repo", "run", 10)
+        )
+    (attempt,) = evidence.runs[0].attempts
+    assert [(j.metadata["id"], j.log_status) for j in attempt.jobs] == [
+        (20, "unavailable"),
+        (21, "not_requested"),
+    ]
+    assert len(evidence.notes) == 1 and "request budget" in evidence.notes[0]
+
+
+def test_a_stopped_pr_collection_still_returns_known_run_metadata():
+    pr = {"number": 12, "head": {"sha": "head"}, "base": {"sha": "base"}}
+
+    def handler(request):
+        if request.url.path.endswith("/pulls/12"):
+            return response(pr)
+        assert request.url.path == f"{ROOT}/actions/runs"
+        return response({"workflow_runs": [run(id=10), run(id=11)]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        evidence = GitHubClient(http, request_budget=2).collect(
+            Target("org/repo", "pr", 12)
+        )
+    assert evidence.pull_request == pr
+    assert [(r.metadata["id"], r.attempts) for r in evidence.runs] == [
+        (10, []),
+        (11, []),
+    ]
+    assert len(evidence.notes) == 1 and "request budget" in evidence.notes[0]
+
+
+def test_a_missing_attempt_does_not_stop_other_attempts():
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/runs/10"):
+            return response(run(attempts=3))
+        if path.endswith("/attempts/1"):
+            return httpx.Response(404)
+        if path.endswith("/attempts/2"):
+            return response(run(attempts=2))
+        assert path.endswith(("/attempts/2/jobs", "/attempts/3/jobs"))
+        return response({"jobs": [job(20, "success")]})
+
+    evidence = collect(handler)
+    assert [attempt.number for attempt in evidence.runs[0].attempts] == [2, 3]
+    assert len(evidence.notes) == 1
+    assert "attempt 1" in evidence.notes[0] and "HTTP 404" in evidence.notes[0]
+
+
 def test_direct_attempt_collects_linked_pr_and_only_selected_attempt():
     pr = {"number": 12, "head": {"sha": "head"}, "base": {"sha": "base"}}
     responses = {
@@ -735,6 +842,59 @@ def test_chunked_overflow_records_note_when_step_fallback_hits_limit_or_timeout(
         assert "could not be reached" in note.lower()
 
 
+@pytest.mark.parametrize(
+    ("case", "step_requests", "status", "expected"),
+    [
+        ("recovered", 1, "downloaded", b"failure\n"),
+        ("missing", 1, "interrupted", b"prefix\n"),
+        ("bytes", 0, "interrupted", b"prefix\n"),
+        ("requests", 0, "interrupted", b"prefix\n"),
+        ("deadline", 0, "interrupted", b"prefix\n"),
+        ("truncated", 1, "truncated", b"failure\nmo"),
+    ],
+)
+def test_interrupted_job_log_tries_one_bounded_failed_step(
+    monkeypatch, case, step_requests, status, expected
+):
+    now = 0.0
+    monkeypatch.setattr(github.time, "monotonic", lambda: now)
+
+    class InterruptedStream(httpx.SyncByteStream):
+        def __iter__(self):
+            nonlocal now
+            yield b"prefix\n"
+            if case == "deadline":
+                now = github.COLLECTION_SECONDS
+            raise httpx.ReadError("interrupted")
+
+    requests = []
+
+    def handler(request):
+        requests.append(request.url.path)
+        if "/steps/" not in request.url.path:
+            return httpx.Response(200, stream=InterruptedStream())
+        assert request.url.path.endswith("/steps/2/logs")
+        if case == "missing":
+            return httpx.Response(404)
+        content = b"failure\nmore output" if case == "truncated" else b"failure\n"
+        return httpx.Response(200, content=content)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        client = GitHubClient(http, None, request_budget=1 if case == "requests" else 2)
+        item = github.Job({**job(), "steps": [{"number": 2, "conclusion": "failure"}]})
+        remaining = 7 if case == "bytes" else 17
+        data, evidence_status, used = client._job_log(
+            "/repos/org/repo", item, remaining, []
+        )
+    assert (data, evidence_status) == (expected, status)
+    assert used == 7 + (len(expected) if case in {"recovered", "truncated"} else 0)
+    assert used <= remaining
+    assert len(requests) == 1 + step_requests
+    assert item.log_scope == (
+        "failed_step" if case in {"recovered", "truncated"} else "job"
+    )
+
+
 def test_chunked_exact_limit_eof_skips_step_fallback(monkeypatch):
     monkeypatch.setattr(github, "MAX_LOG_BYTES", 10)
     requested: list[str] = []
@@ -881,6 +1041,29 @@ def test_pagination_limit_preserves_partial_results(monkeypatch):
     evidence = collect(handler)
     assert len(evidence.runs[0].attempts[0].jobs) == 1
     assert "Stopped listing jobs" in evidence.notes[0]
+
+
+@pytest.mark.parametrize("total", [None, 2, 3])
+def test_job_listing_checks_reported_total_across_pages(total):
+    def handler(request):
+        if request.url.path.endswith("/runs/10"):
+            return response(run())
+        if request.url.params.get("page") == "2":
+            return response({"jobs": [job(21, conclusion="success")]})
+        page = {"jobs": [job(conclusion="success")]}
+        if total is not None:
+            page["total_count"] = total
+        return response(page, headers={"Link": '<?page=2>; rel="next"'})
+
+    evidence = collect(handler)
+    attempt = evidence.runs[0].attempts[0]
+    assert [item.metadata["id"] for item in attempt.jobs] == [20, 21]
+    assert attempt.inventory_complete is (total != 3)
+    assert evidence.notes == (
+        ["GitHub jobs listing is incomplete: received 2 of 3 reported rows."]
+        if total == 3
+        else []
+    )
 
 
 def test_token_precedence_and_gh_fallback(monkeypatch):

@@ -70,6 +70,15 @@ def render(report: dict[str, Any], *, markdown: bool) -> str:
         if finding["other_context_prs"]:
             peers = ", ".join(f"#{number}" for number in finding["other_context_prs"])
             lines.append(f"Also observed outside this verified context in {peers}.")
+        if finding["comparable_successful_step_prs"]:
+            peers = ", ".join(
+                f"#{inline(number)}"
+                for number in finding["comparable_successful_step_prs"]
+            )
+            lines.append(
+                f"Comparable passing step observed in {peers} "
+                "(no individual test pass attested)."
+            )
         for job in finding["occurrences"]:
             link = source(f"Job {job['job_id']}", job["job_url"])
             attempt = source(f"attempt {job['attempt']}", job["attempt_url"])

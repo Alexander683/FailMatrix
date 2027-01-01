@@ -33,12 +33,16 @@ _EXCEPTION = re.compile(
     r"^(?P<type>(?:[\w]+\.)*[A-Z]\w*(?:Error|Exception|Failure)|Error|Exception)"
     r"(?::\s*(?P<message>.*))?$"
 )
-_PYTEST = re.compile(
-    r"^(?:FAILED|ERROR)\s+(?:\[\d+(?:\.\d+)?s\]\s+)?"
-    r"(\S+::\S+)(?:\s+-\s+(.*))?$"
+_PYTEST_PREFIX = re.compile(
+    r"^(?:FAILED CONSISTENTLY:\s+|(?:FAILED|ERROR)\s+(?:\[\d+(?:\.\d+)?s\]\s+)?)"
+    r"(\S+?::[^\s\[\]]+)"
 )
-_CONSISTENT = re.compile(r"^FAILED CONSISTENTLY:\s+(\S+\.py::\S+)$")
+_PYTEST_SEPARATOR = re.compile(r"\s+-\s+")
 _UNDERSCORES = re.compile(r"^_+\s+((?:test_|Test)\S.*?)\s+_+$")
+_PYTEST_COLLECTION = re.compile(r"^_+\s+ERROR collecting .+\s+_+$")
+_CMAKE_MISSING_PACKAGE = re.compile(
+    r"""^Could not find a package configuration file provided by ["'][^"']+["']"""
+)
 _TEST = re.compile(
     r"^(?:--- FAIL:\s+(\S+)|(?:FAIL|ERROR):\s+([^\s]+\s+\([^)]+\))|[●✕]\s+(.+))"
 )
@@ -46,7 +50,8 @@ _FRAME = re.compile(r'^(?:\s+File ".+", line \d+|\s+at\s+\S.+)')
 _PYTHON_START = ("Traceback", 'File "')
 _PYTEST_FRAME = re.compile(r"^(\S+\.py):(\d+):(?:\s+in\s+(\S+)|\s*[\w.]*Error\b)")
 _NOISE = re.compile(
-    r"^(?:##\[warning\]|::warning\b|warn(?:ing)?(?:\b|:)|npm warn\b|"
+    r"^(?:##\[(?:warning|notice)\]|::(?:warning|notice)\b|"
+    r"warn(?:ing)?(?:\b|:)|npm warn\b|"
     r"retrying\b|will retry\b|attempt \d+/\d+\b|post job cleanup\b|"
     r"process completed with exit code\b|the process .+ failed with exit code\b|"
     r"command (?:failed|exited) with (?:exit code|status)\b|"
@@ -68,6 +73,7 @@ _RULES = tuple(
         (
             "repository_policy",
             r"\b(?:PR|pull request) title (?:must|does not|is invalid)"
+            r"|^(?:PR|pull request) is not squashed\b"
             r"|\b(?:repository|branch protection) policy (?:violation|rejected)"
             r"|\bGH013: repository rule violations\b"
             r"|\b(?:CLA|contributor license agreement) (?:is required|not signed)"
@@ -86,6 +92,8 @@ _RULES = tuple(
             "network",
             r"^(?!.*\b(?:AssertionError|assert(?:ion)?|retrying|retry in|will retry)\b)"
             r".*(?:\bHTTP (?:Error )?429\b|\breturned error: 429\b"
+            r"|Response status code does not indicate success: 429 "
+            r"\(Too Many Requests\)"
             r"|\b429:? (?:Client Error: )?Too Many Requests\b|\btoomanyrequests:"
             r"|\brate limit (?:already |of \d+ still )?exceeded\b"
             r"|\bexceeded a secondary rate limit\b)",
@@ -99,7 +107,9 @@ _RULES = tuple(
         (
             "resource",
             r"out of memory|oomkilled|\bENOMEM\b|\bENOSPC\b|no space left on device"
-            r"|cannot allocate memory|MemoryError\b",
+            r"|cannot allocate memory|MemoryError\b"
+            r"|^(?:error:\s*)?(?:failed to createartifact:\s*)?"
+            r"artifact storage quota has been hit\b",
         ),
         (
             "timeout",
@@ -119,12 +129,18 @@ _RULES = tuple(
             r"no matching distribution|could not find a version that satisfies"
             r"|resolutionimpossible|unsatisfiable|unable to resolve dependenc"
             r"|cannot find module|ModuleNotFoundError|ERR_MODULE_NOT_FOUND"
-            r"|could not resolve (?:dependencies|package)|\bERESOLVE\b",
+            r"|could not resolve (?:dependencies|package)|\bERESOLVE\b"
+            r"|^npm (?:error|err!) `?npm ci`? can only install packages when your "
+            r"package\.json and (?:package-lock\.json(?: or npm-shrinkwrap\.json)?"
+            r"|npm-shrinkwrap\.json) (?:are|is) in sync\b"
+            r"|^error:\s*these packages do not match the hashes "
+            r"from the requirements file\b",
         ),
         (
             "typecheck",
             r"\b(?:error\s+)?TS\d{4}\b|\[(?:arg-type|assignment|return-value|"
-            r"call-arg|union-attr|attr-defined|override|operator|name-defined|valid-type|"
+            r"call-arg|call-overload|union-attr|attr-defined|override|operator|"
+            r"name-defined|valid-type|"
             r"import-not-found)\]|incompatible type|type .+ is not assignable",
         ),
         (
@@ -172,19 +188,28 @@ _ERROR_MARKER = re.compile(r"^(?:##\[error\]|::error(?: [^:]*)?::)\s*")
 _ERROR_PREFIX = re.compile(r"^error:\s*", re.I)
 _PYTEST_E = re.compile(r"^E\s{2,}")
 _CARGO_SECTION = re.compile(r"^---- ([\w:]+) stdout ----$")
+_CARGO_DOCTEST_PATH = re.compile(r"(?:[A-Za-z]:[/\\])?[\w.@/\\ -]+\.rs")
+_CARGO_DOCTEST_LABEL = re.compile(r"(?:[\w:<>.,& -]+ )?\(line \d+\)")
 _CARGO_PANIC = re.compile(
     r"^thread '([\w:]+)'(?: \(\d+\))? panicked at "
     r"((?:[A-Za-z]:[/\\])?[\w./\\ -]+\.rs:\d+:\d+):(?:\s*(.*))?$"
 )
-_CARGO_ASSERTION = re.compile(r"^assertion (?:`[^`]+` failed|failed\b)")
+_CARGO_PANIC_BOUNDARY = re.compile(
+    r"^(?:---- |thread '[^']+'(?: \(\d+\))? panicked at |"
+    r"note: run with `?RUST_BACKTRACE\b|stack backtrace:|"
+    r"(?:failures|successes):$|test result:|test .+ \.\.\. |running \d+ tests?$|"
+    r"Traceback \(most recent call last\):|"
+    r"error: (?:test failed|doctest failed|could not compile)|"
+    r"::[\w-]+(?:[ \t]|::)|##\[[\w-]+\])"
+)
 _RUST_ERROR = re.compile(r"^error\[E\d{4}\]:\s*\S")
 _ESLINT_ROW = re.compile(r"^(\d+:\d+)[ \t]+(error|warning)[ \t]+(.*)$")
 _ESLINT_RULE = re.compile(r"(?:@[\w-]+/[\w-]+/|@?[\w-]+/)?[\w-]+")
 _ESLINT_FILE = re.compile(
-    r"^(?:[A-Za-z]:[/\\])?[\w./\\ -]+\.(?:[cm]?[jt]s|[jt]sx|vue|svelte)$"
+    r"^(?:[A-Za-z]:[/\\])?[\w.@/\\ -]+\.(?:[cm]?[jt]s|[jt]sx|vue|svelte)$"
 )
 _STRUCTURED_LOCATION = re.compile(
-    r"^((?:[A-Za-z]:[/\\])?[\w./\\ -]+\.(?:rs|[cm]?[jt]s|[jt]sx|vue|svelte))"
+    r"^((?:[A-Za-z]:[/\\])?[\w.@/\\ -]+\.(?:rs|[cm]?[jt]s|[jt]sx|vue|svelte))"
     r":\d+:\d+(?=: (?P<kind>panic(?::|$)|error ))"
 )
 _NPM_CODE = re.compile(r"^npm (?:error|ERR!) code \S+$", re.I)
@@ -201,11 +226,13 @@ _CLASSIFY_LITERALS = tuple(
         "|no matching distribution|version that satisfies|resolutionimpossible"
         "|unsatisfiable|cannot find module|err_module_not_found|eresolve"
         "|incompatible type|not assignable|arg-type|assignment|return-value|call-arg"
+        "|call-overload"
         "|union-attr|attr-defined|override|operator|name-defined|valid-type"
         "|import-not-found|found |reformat|invalid |unknown |configuration"
         "|unrecognized arguments|yaml|missing required|compilation|undefined reference"
         "|linker command|could not compile|title |policy |gh013:|cla "
-        "|contributor license|ruleset|regression|threshold"
+        "|contributor license|ruleset|not squashed|regression|threshold"
+        "|artifact storage quota|npm ci|import file mismatch:"
     ).split("|")
 )
 _SUPPORTED = {"downloaded", "truncated", "timed_out", "interrupted"}
@@ -314,9 +341,59 @@ def _fingerprint(finding: _Finding, test_id: str | None) -> str:
     return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
 
+def _pytest_summary(line: str) -> tuple[str, str | None] | None:
+    prefix = _PYTEST_PREFIX.match(line)
+    if not prefix:
+        return None
+
+    # Parameter IDs can contain nested brackets and even the diagnostic separator.
+    # Scan once so a truncated ID cannot be mistaken for a shorter test name.
+    end = prefix.end()
+    if line.startswith("[", end):
+        depth = 0
+        for i in range(end, len(line)):
+            if line[i] == "[":
+                depth += 1
+            elif line[i] == "]":
+                if depth > 1:
+                    depth -= 1
+                # A literal ] can occur inside an ID such as test_arg[a]b].
+                elif i + 1 == len(line) or _PYTEST_SEPARATOR.match(line, i + 1):
+                    end = i + 1
+                    break
+        else:
+            return None
+
+    node = line[prefix.start(1) : end]
+    if end == len(line):
+        return node, None
+    separator = _PYTEST_SEPARATOR.match(line, end)
+    if not separator:
+        return None
+    return node, line[separator.end() :]
+
+
 def _test_matches(node: str, label: str) -> bool:
-    qualified = node.split("::", 1)[-1]
-    return label in {node, qualified.replace("::", "."), node.rsplit("::", 1)[-1]}
+    qualified, bracket, params = node.split("::", 1)[-1].partition("[")
+    suffix = bracket + params
+    return label in {
+        node,
+        qualified.replace("::", ".") + suffix,
+        qualified.rsplit("::", 1)[-1] + suffix,
+    }
+
+
+def _cargo_doctest_id(header: str) -> str | None:
+    # The suffix and delimiter are fixed by rustdoc. Split once instead
+    # of letting ambiguous path/label spacing drive regex backtracking.
+    path, sep, label = header.rpartition(".rs - ")
+    if (
+        sep
+        and _CARGO_DOCTEST_PATH.fullmatch(path + ".rs")
+        and _CARGO_DOCTEST_LABEL.fullmatch(label)
+    ):
+        return header
+    return None
 
 
 def classify_log(
@@ -426,7 +503,11 @@ def classify_log(
     pending_diagnosis: _Finding | None = None
     pending_trace: list[str] = []
     cargo_test = None
+    cargo_doctest = False
+    cargo_detail_index = -1
     eslint_file = None
+    collecting = False
+    cmake_error = False
 
     def flush_pending() -> None:
         nonlocal pending_diagnosis
@@ -437,6 +518,8 @@ def classify_log(
             pending_trace.clear()
 
     for index, raw in enumerate(lines):
+        if index == cargo_detail_index:
+            continue
         content = _ANSI.sub("", raw) if has_ansi and "\x1b" in raw else raw
         if content and "0" <= content[0] <= "9":
             content = _TIMESTAMP.sub("", content)
@@ -445,7 +528,16 @@ def classify_log(
             eslint_file = None
             continue
         first = line[0]
+        import_mismatch = collecting and line == "import file mismatch:"
+        collecting = first == "_" and _PYTEST_COLLECTION.fullmatch(line) is not None
+        if first == "C" and line.startswith("CMake Error at "):
+            cmake_error = line.endswith(" (find_package):")
+        elif cmake_error and not content[0].isspace():
+            cmake_error = False
         if first in "#:":
+            if preamble_depth and line.startswith("# "):
+                # Shell comments printed in a runner preamble are not diagnostics.
+                continue
             if line == "::endgroup::" or line.startswith("::group::"):
                 cargo_test = None
                 eslint_file = None
@@ -490,9 +582,17 @@ def classify_log(
             continue
         if cleanup:
             continue
-        if first == "-" and (cargo_section := _CARGO_SECTION.fullmatch(line)):
+        if line.startswith("---- ") and line.endswith(" stdout ----"):
             flush_pending()
-            cargo_test = cargo_section[1]
+            cargo_section = _CARGO_SECTION.fullmatch(line)
+            cargo_test = (
+                cargo_section[1]
+                if cargo_section
+                else _cargo_doctest_id(
+                    line.removeprefix("---- ").removesuffix(" stdout ----")
+                )
+            )
+            cargo_doctest = cargo_test is not None and cargo_section is None
             eslint_file = None
             test_id = None
             trace = []
@@ -534,27 +634,46 @@ def classify_log(
             if eslint_row[2] == "warning":
                 continue
             # Split columns rather than using an ambiguous regex for the free
-            # form diagnostic message. A rule must be a separate final column.
-            columns = re.split(r"[ \t]{2,}", eslint_row[3].strip())
-            if len(columns) < 2 or not _ESLINT_RULE.fullmatch(columns[-1]):
+            # form diagnostic message. Except for parsing errors, a rule
+            # must be a separate final column.
+            row_message = eslint_row[3].strip()
+            columns = re.split(r"[ \t]{2,}", row_message)
+            if (
+                row_message.startswith("Parsing error:")
+                and row_message[len("Parsing error:") :].strip()
+            ):
+                # Stylish omits the rule column for parser diagnostics.
+                detail = row_message
+            elif len(columns) >= 2 and _ESLINT_RULE.fullmatch(columns[-1]):
+                detail = "  ".join(columns)
+            else:
                 continue
             special_category = "lint"
             special_message = (
-                f"{eslint_file}:{eslint_row[1]}: "
-                + f"error {'  '.join(columns[:-1])}  {columns[-1]}"
+                f"{eslint_file}:{eslint_row[1]}: error {detail}"
                 if eslint_file
                 else line
             )
         else:
             eslint_file = None
         if cargo_test and first == "t" and (panic := _CARGO_PANIC.fullmatch(line)):
-            if panic[1] == cargo_test:
+            if panic[1] == cargo_test or (cargo_doctest and panic[1] == "main"):
                 detail = panic[3] or ""
                 if not detail and index + 1 < len(lines):
                     next_line = _ANSI.sub("", lines[index + 1])
                     next_line = _TIMESTAMP.sub("", next_line).strip()
-                    if _CARGO_ASSERTION.match(next_line):
+                    # Rust prints arbitrary panic payloads directly below the
+                    # panic site. Never consume a new section or runner marker.
+                    if (
+                        next_line
+                        and not _CARGO_PANIC_BOUNDARY.match(next_line)
+                        and not _RUST_ERROR.match(next_line)
+                        and not _ESLINT_ROW.fullmatch(next_line)
+                        and not _pytest_summary(next_line)
+                        and not _TEST.match(next_line)
+                    ):
                         detail = next_line
+                        cargo_detail_index = index + 1
                 special_category = "test"
                 special_test = cargo_test
                 special_message = f"{panic[2]}: panic"
@@ -600,11 +719,11 @@ def classify_log(
         if _RUST_ERROR.match(line):
             special_category = "build"
             special_message = line
-        summary = _PYTEST.match(line)
-        confirmed = _CONSISTENT.match(line)
-        if confirmed:
-            if confirmed[1] not in confirmed_ids:
-                confirmed_ids.append(confirmed[1])
+        summary = _pytest_summary(line)
+        if line.startswith("FAILED CONSISTENTLY:"):
+            if summary and summary[1] is None and ".py::" in summary[0]:
+                if summary[0] not in confirmed_ids:
+                    confirmed_ids.append(summary[0])
             continue
         test = _TEST.match(line)
         section = _UNDERSCORES.match(line)
@@ -621,7 +740,7 @@ def classify_log(
             attach_frames = False
             attached_trailing = False
             if summary:
-                test_id = summary[1]
+                test_id = summary[0]
             else:
                 assert test is not None
                 test_id = next(group for group in test.groups() if group)
@@ -665,7 +784,7 @@ def classify_log(
             attached_trailing = False
         attach_frames = False
 
-        message = special_message or ((summary[2] or line) if summary else line)
+        message = special_message or ((summary[1] or line) if summary else line)
         if test and test[1]:
             message = f"--- FAIL: {test_id}"
         if message.startswith("E"):
@@ -673,9 +792,28 @@ def classify_log(
         if message == "AssertionError" and source_assertion and not summary:
             message = f"AssertionError: {source_assertion}"
         exception = _EXCEPTION.match(message)
-        category = special_category or next(
-            (name for name, rule in _RULES if rule.search(message)), None
+        category: str | None
+        if special_category:
+            category = special_category
+        elif import_mismatch:
+            category = "configuration"
+        elif cmake_error and _CMAKE_MISSING_PACKAGE.match(message):
+            category = "dependency"
+        elif exception and exception["type"].rsplit(".", 1)[-1] == "AssertionError":
+            category = "test"
+        else:
+            category = next(
+                (name for name, rule in _RULES if rule.search(message)), None
+            )
+        lint_annotation = (
+            category is None
+            and marked_error
+            and message.lower().startswith(
+                ("undefined name '", 'undefined name "', "undefined name `")
+            )
         )
+        if lint_annotation:
+            category = "lint"
         if category is None and (test_id or summary):
             if exception or summary or test:
                 category = "test"
@@ -687,12 +825,14 @@ def classify_log(
             continue
 
         strength = 1 if category == "unknown" else 3
+        if lint_annotation:
+            strength = 4
         if message == _CONTAINER_WRAPPER:
             # Keep the runner's generic error only when the step has no better detail.
             strength = 0
         if summary:
             strength = (
-                4 if summary[2] and (not exception or exception["message"]) else 2
+                4 if summary[1] and (not exception or exception["message"]) else 2
             )
         if test_id and exception and exception["message"]:
             strength = 5
@@ -708,14 +848,16 @@ def classify_log(
             strength = 2
         if special_test:
             strength = 4
-        if _NPM_CODE.match(message):
+        if _NPM_CODE.match(message) or message.casefold() == "lint failed!":
             strength = 2
         candidate = _Finding(
             category,
             message,
             step,
             exception["type"] if exception else None,
-            special_test if special_category else test_id,
+            special_test
+            if special_category
+            else (None if import_mismatch else test_id),
             tuple(trace)
             if exception or (test_id and message.startswith("assert "))
             else (),

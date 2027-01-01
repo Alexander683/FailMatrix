@@ -36,6 +36,11 @@ from failmatrix.history.test_results import TestManifest
 
 _APPLICATION_ID = 0x464D4853
 _MIGRATIONS = ("001_initial.sql", "002_test_outcomes.sql", "003_pr_comparison.sql")
+_HISTORY_TABLES = (
+    {"repositories", "runs", "attempts", "jobs", "occurrences"},
+    {"test_reports", "test_outcomes"},
+    {"pr_revisions", "pr_attempts", "comparison_job_contexts"},
+)
 
 
 def default_db() -> Path:
@@ -54,7 +59,12 @@ class SQLiteStore:
 
     @contextmanager
     def _connection(
-        self, *, write: bool = False, initialize: bool = False, minimum_version: int = 1
+        self,
+        *,
+        write: bool = False,
+        initialize: bool = False,
+        minimum_version: int = 1,
+        allow_empty: bool = False,
     ) -> Iterator[sqlite3.Connection]:
         db = None
         try:
@@ -80,7 +90,7 @@ class SQLiteStore:
                 db.execute("BEGIN IMMEDIATE")
             else:
                 db.execute("BEGIN")
-            self._schema(db, initialize, minimum_version)
+            self._schema(db, initialize, minimum_version, allow_empty=allow_empty)
             yield db
             db.commit()
         except sqlite3.Error as error:
@@ -99,7 +109,13 @@ class SQLiteStore:
                 db.close()
 
     @staticmethod
-    def _schema(db: sqlite3.Connection, initialize: bool, minimum_version: int) -> None:
+    def _schema(
+        db: sqlite3.Connection,
+        initialize: bool,
+        minimum_version: int,
+        *,
+        allow_empty: bool = False,
+    ) -> None:
         app_id = db.execute("PRAGMA application_id").fetchone()[0]
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if app_id != _APPLICATION_ID:
@@ -108,6 +124,8 @@ class SQLiteStore:
                 and db.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
                 is None
             )
+            if empty and allow_empty and not initialize:
+                return
             if not (initialize and empty):
                 raise HistoryError("File is not a FailMatrix history database.")
             db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
@@ -139,11 +157,42 @@ class SQLiteStore:
         with self._connection(write=True, initialize=True):
             pass
 
-    def status(self) -> int | None:
+    def status(self, *, verify_tables: bool = False) -> int | None:
         if not self.path.exists():
             return None
         with self._connection() as db:
-            return int(db.execute("PRAGMA user_version").fetchone()[0])
+            version = int(db.execute("PRAGMA user_version").fetchone()[0])
+            if verify_tables:
+                self._verify_tables(db, version)
+            return version
+
+    @staticmethod
+    def _verify_tables(db: sqlite3.Connection, version: int) -> None:
+        tables = {
+            row[0]
+            for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        required = set().union(*_HISTORY_TABLES[:version])
+        if not required.issubset(tables):
+            raise HistoryError(
+                "History database is missing required tables. Restore a backup "
+                "or choose a different database."
+            )
+
+    def preflight(self) -> None:
+        """Validate history for a later save without creating or migrating it."""
+        # A dangling link occupies the path even though its target is missing.
+        try:
+            self.path.lstat()
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise HistoryError("History database is unavailable or invalid.") from None
+        with self._connection(allow_empty=True) as db:
+            version = int(db.execute("PRAGMA user_version").fetchone()[0])
+            if version == 0:
+                return
+            self._verify_tables(db, version)
 
     def save(
         self,
@@ -523,6 +572,20 @@ class SQLiteStore:
         )
         outcomes = {}
         with self._connection(write=not dry_run) as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if not dry_run and version >= 2:
+                # Removing a sibling must not make an ambiguous report comparable.
+                db.execute(
+                    """UPDATE test_reports SET context_conflict=1
+                    WHERE context_conflict=0 AND job_id IN (
+                        SELECT sibling.id FROM jobs removed JOIN jobs sibling
+                        ON sibling.attempt_id=removed.attempt_id
+                           AND sibling.name=removed.name
+                        WHERE removed.started_at < ?
+                          AND (sibling.started_at IS NULL OR sibling.started_at >= ?)
+                    )""",
+                    (before, before),
+                )
             for table, condition, params in (
                 ("jobs", jobs, (before,)),
                 ("attempts", attempts, (before, before)),
@@ -535,12 +598,28 @@ class SQLiteStore:
                 )
                 if not dry_run:
                     db.execute(f"DELETE FROM {table} WHERE {condition}", params)
-            if not dry_run and db.execute("PRAGMA user_version").fetchone()[0] >= 3:
-                db.execute(
-                    """DELETE FROM pr_revisions WHERE observed_at < ? AND NOT EXISTS
-                    (SELECT 1 FROM pr_attempts WHERE revision_id=pr_revisions.id)""",
-                    (before,),
-                )
+            if version >= 3:
+                if dry_run:
+                    # A deleted attempt also removes its PR links. Reuse the
+                    # attempt predicate when predicting orphaned revisions.
+                    outcomes["pr_revisions"] = int(
+                        db.execute(
+                            f"""SELECT count(*) FROM pr_revisions
+                            WHERE observed_at < ? AND NOT EXISTS
+                            (SELECT 1 FROM pr_attempts
+                             JOIN attempts ON attempts.id=pr_attempts.attempt_id
+                             WHERE revision_id=pr_revisions.id
+                             AND ({attempts}) IS NOT TRUE)""",
+                            (before, before, before),
+                        ).fetchone()[0]
+                    )
+                else:
+                    outcomes["pr_revisions"] = db.execute(
+                        """DELETE FROM pr_revisions WHERE observed_at < ?
+                        AND NOT EXISTS (SELECT 1 FROM pr_attempts
+                                        WHERE revision_id=pr_revisions.id)""",
+                        (before,),
+                    ).rowcount
         return outcomes
 
     def forget(self, repo: str) -> int:
@@ -588,20 +667,23 @@ class SQLiteStore:
                 raise HistoryError(
                     "Use --allow-private-history to import non-public results."
                 )
-            if job["configuration"] is not None:
-                try:
-                    steps = json.loads(job["configuration"])["steps"]
-                    known = any(step[0] == manifest.step_number for step in steps)
-                except (ValueError, TypeError, IndexError, KeyError):
-                    raise HistoryError("Saved job configuration is invalid.") from None
-                if not known:
-                    raise HistoryError("Manifest step is absent from the saved job.")
+            if job["configuration"] is None:
+                raise HistoryError(
+                    "Saved job configuration is unavailable; step cannot be verified."
+                )
+            try:
+                steps = json.loads(job["configuration"])["steps"]
+                known = any(step[0] == manifest.step_number for step in steps)
+            except (ValueError, TypeError, IndexError, KeyError):
+                raise HistoryError("Saved job configuration is invalid.") from None
+            if not known:
+                raise HistoryError("Manifest step is absent from the saved job.")
 
             db.execute(
                 """INSERT INTO test_reports(job_id, step_number, manifest_version,
                      context_digest, complete) VALUES (?, ?, 1, ?, ?)
                 ON CONFLICT(job_id, step_number) DO UPDATE SET
-                    complete=max(test_reports.complete, excluded.complete),
+                    complete=min(test_reports.complete, excluded.complete),
                     context_conflict=(test_reports.context_conflict OR
                         test_reports.context_digest <> excluded.context_digest)""",
                 (

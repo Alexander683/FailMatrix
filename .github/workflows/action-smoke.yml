@@ -1,0 +1,31 @@
+name: Composite action smoke test
+
+on: workflow_dispatch
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  smoke:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: report
+        uses: ./
+        with:
+          url: https://github.com/Mohit-25-tech/FailMatrix/pull/177
+          token: ${{ github.token }}
+      - name: Check Markdown report
+        env:
+          REPORT_PATH: ${{ steps.report.outputs.report-path }}
+          REPORT_STATUS: ${{ steps.report.outputs.status }}
+        run: |
+          test "$REPORT_STATUS" = complete_for_collected_runs
+          test -s "$REPORT_PATH"
+          test "$(head -n 1 -- "$REPORT_PATH")" = '# FailMatrix CI report'

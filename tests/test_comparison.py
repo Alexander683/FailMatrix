@@ -25,13 +25,13 @@ import httpx
 import pytest
 from typer.testing import CliRunner
 
-from failmatrix import comparison_cli, comparison_collection
+from failmatrix import comparison_cli, comparison_collection, comparison_reporting
 from failmatrix.cli import app
-from failmatrix.comparison import Observation, Revision, compare
+from failmatrix.comparison import LinkedAttempt, Observation, Revision, compare
 from failmatrix.comparison_collection import collect
 from failmatrix.github import GitHubClient
 from failmatrix.history import storage
-from failmatrix.history.models import Repository
+from failmatrix.history.models import AttemptRecord, HistoryError, JobRecord, Repository
 from failmatrix.security import Redactor
 
 REPO = Repository(12, "octo/shop", "public")
@@ -125,6 +125,66 @@ def test_reused_run_is_one_execution_even_with_multiple_jobs():
     assert [item["occurrence_count"] for item in report["findings"]] == [1, 1]
 
 
+@pytest.mark.parametrize("reuse_run", [False, True])
+def test_passing_peer_requires_independent_run_online_and_offline(tmp_path, reuse_run):
+    failure = observation(1)
+    peer = passing(2, run_id=failure.run_id, attempt=2) if reuse_run else passing(2)
+    rows = [failure, peer]
+    first = revision(1)
+    revisions = [first, revision(2, head=first.head) if reuse_run else revision(2)]
+    store = storage.SQLiteStore(tmp_path / "history.sqlite")
+    for item, row in zip(revisions, rows, strict=True):
+        signatures = ((FINGERPRINT, "test"),) if row.fingerprint else ()
+        job = JobRecord(
+            row.job_id,
+            row.started_at,
+            row.name,
+            row.configuration,
+            row.status,
+            row.conclusion,
+            row.log_status,
+            row.log_scope,
+            4 if signatures else 0,
+            signatures,
+        )
+        attempt = AttemptRecord(
+            row.run_id,
+            row.workflow_id,
+            row.workflow_path,
+            "main",
+            row.event,
+            row.started_at,
+            row.attempt,
+            item.head,
+            "[]",
+            row.started_at,
+            row.attempt_status,
+            row.attempt_conclusion,
+            (job,),
+        )
+        links = LinkedAttempt(
+            attempt,
+            row.workflow_digest,
+            row.provenance,
+            row.inventory_complete,
+            {(row.job_id, FINGERPRINT): 2} if signatures else {},
+        )
+        store.save(REPO, [attempt], comparison=(item, [links]))
+
+    online = compare(REPO, [1, 2], revisions, rows, [])
+    saved_revisions, saved_rows, capped = store.comparison_rows(REPO, [1, 2], 2)
+    offline = compare(REPO, [1, 2], saved_revisions, saved_rows, [], offline=True)
+    assert not capped
+    assert online["coverage"] == offline["coverage"]
+    assert online["findings"] == offline["findings"]
+    finding = online["findings"][0]
+    assert finding["status"] == (
+        "observed_in_one_pr" if reuse_run else "potentially_pr_specific"
+    )
+    assert finding["comparable_successful_step_prs"] == ([] if reuse_run else [2])
+    assert finding["occurrence_count"] == 1
+
+
 @pytest.mark.parametrize(
     "changes",
     [
@@ -182,6 +242,67 @@ def test_specificity_requires_every_peer_to_cover_the_step(peers, complete, stat
     assert report["findings"][0]["status"] == status
 
 
+@pytest.mark.parametrize("markdown", [True, False])
+def test_render_lists_comparable_passing_step_prs(markdown):
+    report = compare(
+        REPO,
+        [1, 3, 2],
+        [revision(1), revision(2), revision(3)],
+        [observation(1), passing(3), passing(2)],
+        [],
+    )
+    assert report["findings"][0]["status"] == "potentially_pr_specific"
+    rendered = comparison_reporting.render(report, markdown=markdown)
+    assert (
+        "Comparable passing step observed in #2, #3 "
+        "(no individual test pass attested)." in rendered
+    )
+
+
+@pytest.mark.parametrize(
+    "markdown,expected",
+    [
+        (True, r"#2 \# x, #\[y\]\(https\://example.com\)"),
+        (False, "#2 # x, #[y](https://example.com)"),
+    ],
+)
+def test_render_sanitizes_comparable_passing_step_prs(markdown, expected):
+    report = compare(
+        REPO,
+        [1, 2],
+        [revision(1), revision(2)],
+        [observation(1), passing(2)],
+        [],
+    )
+    finding = report["findings"][0]
+    finding["comparable_successful_step_prs"] = ["2\n# x", "[y](https://example.com)"]
+    rendered = comparison_reporting.render(report, markdown=markdown)
+    line = next(
+        row for row in rendered.splitlines() if row.startswith("Comparable passing")
+    )
+    assert line == (
+        f"Comparable passing step observed in {expected} "
+        "(no individual test pass attested)."
+    )
+
+
+@pytest.mark.parametrize("markdown", [True, False])
+def test_render_omits_comparable_passing_line_without_peers(markdown):
+    report = compare(
+        REPO,
+        [1, 2],
+        [revision(1), revision(2)],
+        [observation(1), observation(2, base="b" * 40)],
+        [],
+    )
+    assert report["findings"]
+    assert not any(
+        item["comparable_successful_step_prs"] for item in report["findings"]
+    )
+    rendered = comparison_reporting.render(report, markdown=markdown)
+    assert "Comparable passing step" not in rendered
+
+
 def mock_github(
     *,
     conclusions=("failure", "failure"),
@@ -192,6 +313,8 @@ def mock_github(
     discover=False,
     denied=None,
     invalid_fork=False,
+    log=LOG,
+    step_name="pytest -q",
 ):
     base = "b" * 40 if rebase else BASE
     requests = []
@@ -300,7 +423,7 @@ def mock_github(
                             "steps": [
                                 {
                                     "number": 1,
-                                    "name": "pytest -q",
+                                    "name": step_name,
                                     "conclusion": outcome,
                                 },
                             ],
@@ -311,7 +434,7 @@ def mock_github(
         if path in {f"/actions/jobs/{job}/logs" for job in (201, 202)}:
             if blocked and str(blocked) in path:
                 return httpx.Response(403, headers={"x-ratelimit-remaining": "0"})
-            return httpx.Response(200, content=LOG + f"\nToken: {TOKEN}\n".encode())
+            return httpx.Response(200, content=log + f"\nToken: {TOKEN}\n".encode())
         pytest.fail(f"Unexpected request path {path}")
 
     return httpx.MockTransport(response), requests
@@ -367,6 +490,44 @@ def test_live_adapter_save_cache_and_offline_cli(tmp_path, monkeypatch):
             )
         if format == "markdown":
             assert "[Job 201]" in rendered.stdout
+
+
+@pytest.mark.parametrize(
+    ("outcome", "error", "failures", "retained"),
+    [
+        ("timed_out", "TimeoutError: exceeded 60s", 1, 1),
+        ("failure", "AssertionError: synthetic mismatch", 20, 16),
+    ],
+)
+def test_retained_step_provenance_is_comparable_and_cached(
+    tmp_path, outcome, error, failures, retained
+):
+    log = (
+        "##[group]Run pytest -q\n##[endgroup]\n"
+        + "".join(
+            f"FAILED tests/synthetic_example.py::test_{index} - {error}\n"
+            for index in range(failures)
+        )
+    ).encode()
+    transport, requests = mock_github(
+        conclusions=(outcome, outcome), log=log, step_name="Run pytest -q"
+    )
+    store = storage.SQLiteStore(tmp_path / "history.sqlite")
+    reports = []
+    with httpx.Client(transport=transport) as client:
+        for _ in range(2):
+            revisions, rows, notes = collect(
+                GitHubClient(client), REPO, [1, 2], store, Redactor(), save=True
+            )
+            reports.append(compare(REPO, [1, 2], revisions, rows, notes)["findings"])
+
+    assert sum(path.endswith("/logs") for path in requests) == 2
+    assert reports[1] == reports[0]
+    assert len(reports[0]) == retained
+    for finding in reports[0]:
+        assert finding["status"] == "shared"
+        assert finding["context"] == "matching_observed_configuration"
+        assert [item["step_number"] for item in finding["occurrences"]] == [1, 1]
 
 
 def test_v2_migration_rebases_pruning_and_repository_isolation(tmp_path, monkeypatch):
@@ -464,6 +625,51 @@ def test_corrupt_cache_does_not_discard_online_reports(tmp_path):
     assert store.path.read_bytes() == b"invalid"
 
 
+@pytest.mark.parametrize("fail_count", [0, 1, 2])
+@pytest.mark.parametrize("strict", [False, True])
+def test_compare_reports_save_failures_without_corrupting_json(
+    tmp_path, monkeypatch, fail_count, strict
+):
+    transport, _ = mock_github()
+    client = httpx.Client
+    monkeypatch.setattr(
+        comparison_cli.httpx, "Client", lambda **_: client(transport=transport)
+    )
+    monkeypatch.setattr(comparison_cli, "github_token", lambda: TOKEN)
+    calls = []
+
+    def save(self, repo, attempts, *, comparison):
+        calls.append(comparison[0].number)
+        if len(calls) <= fail_count:
+            raise HistoryError(f"History database is busy. Retry shortly. {TOKEN}")
+
+    monkeypatch.setattr(storage.SQLiteStore, "save", save)
+    options = [
+        "compare",
+        "--repo",
+        REPO.slug,
+        "--db",
+        str(tmp_path / "history.sqlite"),
+        "--pr",
+        "1",
+        "--pr",
+        "2",
+        "--format",
+        "json",
+        "--save-history",
+    ]
+    if strict:
+        options.append("--require-save")
+    result = CliRunner().invoke(app, options)
+    assert calls == [1, 2]
+    assert result.exit_code == int(strict and fail_count > 0)
+    report = json.loads(result.stdout)
+    assert report["schema_version"] == 1 and report["findings"]
+    assert sum("History save failed" in note for note in report["notes"]) == fail_count
+    assert result.stderr.count("History save failed") == fail_count
+    assert TOKEN not in result.output
+
+
 def test_empty_discovery_and_old_offline_database(tmp_path, monkeypatch):
     transport, _ = mock_github(denied="/pulls")
     client = httpx.Client
@@ -539,6 +745,7 @@ def test_private_consent_and_cli_validation(tmp_path, monkeypatch):
         ["--limit", "3"],
         ["--format", "html"],
         ["--offline", "--save-history"],
+        ["--require-save"],
         ["--since", "2027-01-01", "--until", "2026-01-01"],
     ):
         assert runner.invoke(app, [*args, *extra]).exit_code == 2
@@ -546,6 +753,7 @@ def test_private_consent_and_cli_validation(tmp_path, monkeypatch):
         app, ["compare", "--repo", "example/x?token=no", "--discover"]
     )
     assert invalid.exit_code == 1 and "token=no" not in invalid.output
+    assert not invalid.stdout and "--repo OWNER/REPO" in invalid.stderr
 
 
 def test_workflow_callee_cycle_and_external_reference():

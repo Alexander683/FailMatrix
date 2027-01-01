@@ -90,6 +90,8 @@ def exercise(
     evidence=None,
     parents=None,
     workflows=None,
+    baseline_total=1,
+    baseline_job_total=None,
 ):
     requests = []
     baseline = {
@@ -118,7 +120,7 @@ def exercise(
             if unavailable:
                 return httpx.Response(403)
             return httpx.Response(
-                200, json={"workflow_runs": [baseline], "total_count": 1}
+                200, json={"workflow_runs": [baseline], "total_count": baseline_total}
             )
         if path == f"{ROOT}/commits/{MERGE}" and parents is not None:
             return httpx.Response(
@@ -146,10 +148,10 @@ def exercise(
         if path.endswith("/attempts/1/jobs") and previous is not None:
             return httpx.Response(200, json={"jobs": previous})
         if path.endswith("/jobs"):
-            return httpx.Response(
-                200,
-                json={"jobs": jobs if jobs is not None else [metadata(200, "success")]},
-            )
+            payload = {"jobs": jobs if jobs is not None else [metadata(200, "success")]}
+            if baseline_job_total is not None:
+                payload["total_count"] = baseline_job_total
+            return httpx.Response(200, json=payload)
         if path.endswith("/logs") and logs is not None:
             value = logs[int(path.split("/")[-2])]
             if isinstance(value, int):
@@ -486,12 +488,75 @@ def test_a_skipped_baseline_failure_step_cannot_support_a_pass():
     assert verdict.verdict == "inconclusive"
 
 
-def test_redacted_baseline_log_cannot_supply_a_fingerprint_or_excerpt():
+def test_duplicate_step_numbers_cannot_support_baseline_or_rerun():
+    evidence = pr_evidence(rerun=True)
+    baseline = metadata(200, "success")
+    for job in [baseline, *(a.jobs[0].metadata for a in evidence.runs[0].attempts)]:
+        job["steps"][1]["number"] = job["steps"][0]["number"]
+    verdict, _ = exercise(evidence=evidence, jobs=[baseline])
+    assert verdict.verdict == "inconclusive"
+    assert not verdict.pr_reruns
+    assert verdict.baselines[0].relation == "incompatible_execution"
+
+
+@pytest.mark.parametrize("rerun", [False, True])
+def test_duplicate_pr_job_names_cannot_support_attribution(rerun):
+    evidence = pr_evidence(rerun=rerun)
+    jobs = evidence.runs[0].attempts[0].jobs
+    jobs.append(Job(metadata(102, "success")))
+    verdict, _ = exercise(evidence=evidence, unavailable=rerun)
+    assert verdict.verdict == "inconclusive"
+    assert not verdict.baselines and not verdict.pr_reruns
+    assert "The PR job name is ambiguous within its attempt." in verdict.reasons
+
+    jobs.pop()
+    control, _ = exercise(evidence=evidence, unavailable=rerun)
+    assert control.verdict == (
+        "possible flaky behavior" if rerun else "suspected PR regression"
+    )
+
+
+@pytest.mark.parametrize("kwargs", [{"baseline_total": 2}, {"baseline_job_total": 2}])
+def test_short_baseline_listing_cannot_support_a_pass(kwargs):
+    verdict, _ = exercise(**kwargs)
+    assert verdict.verdict == "inconclusive"
+    assert any("listing was incomplete" in reason for reason in verdict.reasons)
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_incomplete_pr_job_inventory_cannot_support_attribution(index):
+    evidence = pr_evidence(rerun=True)
+    evidence.runs[0].attempts[index].inventory_complete = False
+    verdict, _ = exercise(evidence=evidence, unavailable=index == 1)
+    assert verdict.verdict == "inconclusive"
+    assert not verdict.pr_reruns
+
+
+@pytest.mark.parametrize(
+    ("log", "reason"),
+    [
+        ("INFO finished", "Baseline log did not contain a classifiable failure."),
+        ("fatal: unknown", "Baseline log did not contain a classifiable failure."),
+        ("binary\0log", "Baseline log evidence is insufficient (unsupported_content)."),
+    ],
+)
+def test_unusable_baseline_log_explains_why(log, reason):
+    verdict, _ = exercise(jobs=[metadata(200, "failure")], logs={200: log})
+    assert verdict.verdict == "inconclusive"
+    assert verdict.baselines[0].relation == "insufficient_baseline_log"
+    assert verdict.reasons == [reason]
+
+
+@pytest.mark.parametrize("failure", [LOG, "fatal: unknown"])
+def test_redacted_baseline_log_cannot_supply_a_fingerprint_or_excerpt(failure):
     verdict, _ = exercise(
         jobs=[metadata(200, "failure")],
-        logs={200: LOG + " TOKEN=opaque-baseline-secret"},
+        logs={200: failure + " TOKEN=opaque-baseline-secret"},
     )
     assert verdict.verdict == "inconclusive"
+    assert verdict.reasons == [
+        "Baseline failure evidence was redacted and cannot be compared."
+    ]
     assert verdict.baselines[0].fingerprint is None
     assert verdict.baselines[0].excerpt is None
     assert "opaque-baseline-secret" not in str(verdict)
@@ -600,11 +665,10 @@ def test_passing_and_failing_matrix_jobs_do_not_imply_flaky_reruns():
 
 
 def test_shared_baseline_requests_and_logs_are_cached_across_occurrences():
-    pr = pr_evidence(
-        pr_jobs=[
-            Job(metadata(100, "failure"), "downloaded", LOG),
-            Job(metadata(101, "failure"), "downloaded", LOG),
-        ]
+    pr = pr_evidence()
+    run = pr.runs[0]
+    run.attempts.append(
+        Attempt(2, run.metadata, [Job(metadata(101, "failure"), "downloaded", LOG)])
     )
     verdict, requests = exercise(
         evidence=pr,

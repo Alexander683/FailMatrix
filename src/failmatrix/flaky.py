@@ -169,7 +169,9 @@ def _evaluate(entry: dict[str, Any]) -> None:
     passes = sum(item["outcome"] == "passed" for item in accepted)
     fails = len(accepted) - passes
     transitions = 0
+    transition_runs = 0
     for history in histories.values():
+        before = transitions
         pending_fail = False
         for sample in sorted(history, key=lambda item: item["attempt"]):
             if sample["outcome"] == "failed":
@@ -177,12 +179,16 @@ def _evaluate(entry: dict[str, Any]) -> None:
             elif pending_fail:
                 transitions += 1
                 pending_fail = False
+        transition_runs += transitions > before
     if transitions:
         verdict = "suspected_flaky"
-        confidence = "high" if transitions >= 2 else "moderate"
-        explanation = (
-            f"{transitions} comparable failure-to-pass transition(s) in the same run."
+        confidence = "high" if transition_runs >= 2 else "moderate"
+        scope = (
+            "in the same run"
+            if transition_runs == 1
+            else f"across {transition_runs} distinct runs"
         )
+        explanation = f"{transitions} comparable failure-to-pass transition(s) {scope}."
     elif not passes and len(histories) >= 2:
         verdict, confidence = "recurring_failure", "moderate"
         explanation = "Comparable failures in distinct runs without an observed pass."
