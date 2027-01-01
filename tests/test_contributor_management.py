@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from runpy import run_path
 from unittest.mock import Mock
@@ -115,6 +115,7 @@ def test_interest_events_only_assign_on_open_or_eligible_label(action):
         [issue(), issue(), issue(state="closed"), {**issue(), "pull_request": {}}],
         saved,
         issue(alice),
+        [claim("2026-01-02T00:00:00Z")],
     ]
     event = {
         "action": action,
@@ -126,14 +127,11 @@ def test_interest_events_only_assign_on_open_or_eligible_label(action):
         api.request.assert_not_called()
         api.comment.assert_not_called()
         return
-    assert api.request.call_args.args == (
-        "issues/42/assignees",
-        "POST",
-        {"assignees": ["Alice"]},
-    )
+    api.request.assert_any_call("issues/42/assignees", "POST", {"assignees": ["Alice"]})
     assert api.comment.call_args.args[:2] == (
         42,
-        "@Alice, issue #42 is assigned to you.",
+        "@Alice, issue #42 is assigned to you. Submit a linked PR by "
+        "2026-01-09 00:00:00 UTC. Draft PRs count.",
     )
 
 
@@ -280,8 +278,8 @@ def test_exception_requires_current_maintainer_access_and_can_be_revoked():
             "Issue [#7](https://github.com/owner/repo/issues/7) is assigned to @Bob",
         ),
         ("Fixes #7", issue(alice), None),
-        ("Fixes #7\nFixes #8", issue(), None),
-        ("See #7 for context", issue(), None),
+        ("Fixes #7\nFixes #8", issue(), "Add one same-repository issue"),
+        ("See #7 for context", issue(), "Add one same-repository issue"),
     ],
 )
 def test_warning_requires_a_confirmed_reason(body, linked, message):
@@ -299,8 +297,7 @@ def test_warning_requires_a_confirmed_reason(body, linked, message):
         assert "Contributor eligibility warning" in comment
         assert message in comment
         if linked == issue(bob):
-            assert "14 days" in comment and "open linked PR" in comment
-            assert "Recent contributor activity" in comment
+            assert "168 hours" in comment and "Drafts count" in comment
     else:
         api.comment.assert_not_called()
 
@@ -330,11 +327,124 @@ def test_duplicate_warning_is_rechecked_and_deduplicated():
     api.request.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("case", "closes"),
+    [
+        ("missing", True),
+        ("unassigned", True),
+        ("other-assignee", True),
+        ("closed-issue", True),
+        ("foreign-issue", True),
+        ("duplicate", True),
+        ("grandfathered", False),
+        ("ambiguous", False),
+        ("unexpected-native-link", False),
+        ("permission-error", False),
+        ("assignment-changed", False),
+        ("duplicate-closed", False),
+        ("exception", False),
+        ("valid", False),
+    ],
+)
+def test_enforcement_requires_fresh_definitive_eligibility(case, closes):
+    api = Mock(repo="owner/repo")
+    cutoff = datetime(2026, 1, 2, tzinfo=UTC)
+    candidate = {
+        **pull(
+            42,
+            {
+                "missing": "",
+                "grandfathered": "",
+                "ambiguous": "Fixes #7\nFixes #8",
+                "foreign-issue": "Fixes other/repo#7",
+            }.get(case, "Fixes #7"),
+        ),
+        "created_at": "2026-01-01T23:59:59Z"
+        if case == "grandfathered"
+        else "2026-01-02T00:00:00Z",
+    }
+    earlier = pull(41, "Fixes #7")
+    linked = {
+        "other-assignee": issue(bob),
+        "closed-issue": issue(state="closed"),
+        "duplicate": issue(alice),
+        "duplicate-closed": issue(alice),
+        "valid": issue(alice),
+    }.get(case, issue())
+    api.comments.return_value = []
+    api.pr_issue_links.return_value = {"nodes": [], "pageInfo": {"hasNextPage": False}}
+    if case in {"foreign-issue", "unexpected-native-link"}:
+        api.pr_issue_links.return_value["nodes"] = [
+            {
+                "number": 7 if case == "foreign-issue" else 8,
+                "repository": {
+                    "nameWithOwner": "other/repo"
+                    if case == "foreign-issue"
+                    else "owner/repo"
+                },
+            }
+        ]
+    records = {"pulls/41": earlier, "pulls/42": candidate, "issues/7": linked}
+    api.request.side_effect = lambda path, *args: records[path]
+    pulls = (
+        [earlier, candidate]
+        if case in {"duplicate", "duplicate-closed"}
+        else [candidate]
+    )
+    result = MODULE["evaluate"](api, pulls)[42]
+    if case == "permission-error":
+        api.pr_issue_links.side_effect = RuntimeError("Permission denied")
+    if case == "assignment-changed":
+        api.comment.side_effect = lambda *args: records.update(
+            {"issues/7": issue(alice)}
+        )
+    if case == "duplicate-closed":
+        api.comment.side_effect = lambda *args: earlier.update(state="closed")
+    if case == "exception":
+        api.comments.return_value = [
+            {
+                "body": "/eligibility-exception Approved",
+                "user": {"type": "User", "login": "maintainer"},
+                "author_association": "COLLABORATOR",
+            }
+        ]
+        records["collaborators/maintainer/permission"] = {"role_name": "maintain"}
+
+    MODULE["warn_ineligible"](api, candidate, result, cutoff)
+    writes = [call for call in api.request.call_args_list if len(call.args) > 1]
+    assert bool(writes) is closes
+    if closes:
+        api.request.assert_called_with("pulls/42", "PATCH", {"state": "closed"})
+        api.comment.assert_called_once()
+        assert "closure" in api.comment.call_args.args[1]
+        marker = api.comment.call_args.args[2]
+        api.comments.return_value = [{"user": {"login": MODULE["BOT"]}, "body": marker}]
+        MODULE["warn_ineligible"](api, candidate, result, cutoff)
+        api.comment.assert_called_once()
+    elif case in {
+        "grandfathered",
+        "ambiguous",
+        "permission-error",
+        "unexpected-native-link",
+    }:
+        assert "warning" in api.comment.call_args.args[1]
+    elif case in {"exception", "valid"}:
+        api.comment.assert_not_called()
+
+
+@pytest.mark.parametrize("value", ["", "2026-01-01", "2026-01-03T00:00:00Z"])
+def test_rollout_ignores_unset_malformed_and_future_cutoffs(value):
+    now = datetime(2026, 1, 2, tzinfo=UTC)
+    assert MODULE["rollout_cutoff"](value, now) is None
+    assert MODULE["rollout_cutoff"]("2026-01-02T00:00:00Z", now) == now
+
+
 @pytest.mark.parametrize("change", ["error", "exception", "assigned", "comment-failed"])
 def test_warning_stops_when_fresh_verification_or_comments_fail(change):
     api = Mock(repo="owner/repo")
-    candidate = pull(42, "Fixes #7")
+    candidate = {**pull(42, "Fixes #7"), "created_at": "2026-01-02T00:00:00Z"}
     api.comments.return_value = []
+    api.pr_issue_links.return_value = {"nodes": [], "pageInfo": {"hasNextPage": False}}
     api.request.side_effect = lambda path, *args: (
         candidate if path == "pulls/42" else issue()
     )
@@ -356,7 +466,7 @@ def test_warning_stops_when_fresh_verification_or_comments_fail(change):
     else:
         api.comment.side_effect = RuntimeError("comment could not be posted")
 
-    MODULE["warn_ineligible"](api, candidate, result)
+    MODULE["warn_ineligible"](api, candidate, result, datetime(2026, 1, 2, tzinfo=UTC))
     assert not any(len(call.args) > 1 for call in api.request.call_args_list)
     if change == "comment-failed":
         api.comment.assert_called_once()
@@ -381,12 +491,16 @@ def test_api_failure_skips_warning_and_never_closes_prs():
     [
         ("pull_request_target", "reopened", False),
         ("pull_request_target", "reopened", True),
+        ("pull_request_target", "synchronize", False),
         ("issues", "unassigned", False),
         ("push", None, False),
     ],
 )
 def test_events_warn_open_ineligible_prs_without_closing(event_name, action, resolved):
     candidate, unrelated = pull(42, "Fixes #7"), pull(43, "Fixes #8", sha="b" * 40)
+    for item in (candidate, unrelated):
+        item["created_at"] = "2026-01-01T00:00:00Z"
+    cutoff = datetime(2026, 1, 2, tzinfo=UTC)
     api = Mock(repo="owner/repo")
     api.comments.return_value = []
     api.request.side_effect = lambda path, *args, **kwargs: {
@@ -398,7 +512,7 @@ def test_events_warn_open_ineligible_prs_without_closing(event_name, action, res
     }[path]
     event = {"action": action, "issue": {"number": 7}, "pull_request": candidate}
     MODULE["run"](
-        api, "eligibility", event_name, event, datetime(2026, 1, 30, tzinfo=UTC)
+        api, "eligibility", event_name, event, datetime(2026, 1, 30, tzinfo=UTC), cutoff
     )
     assert not any("PATCH" in call.args for call in api.request.call_args_list)
     warned = [call.args[0] for call in api.comment.call_args_list]
@@ -422,62 +536,113 @@ def test_events_warn_open_ineligible_prs_without_closing(event_name, action, res
         api.comments.side_effect = lambda num: markers.get(num, [])
         api.comment.reset_mock()
         MODULE["run"](
-            api, "eligibility", event_name, event, datetime(2026, 1, 30, tzinfo=UTC)
+            api,
+            "eligibility",
+            event_name,
+            event,
+            datetime(2026, 1, 30, tzinfo=UTC),
+            cutoff,
         )
         api.comment.assert_not_called()
 
 
+def claim(created="2026-01-01T00:00:00Z", event_id=123, actor="github-actions[bot]"):
+    return {
+        "event": "assigned",
+        "id": event_id,
+        "assignee": alice,
+        "actor": {"login": actor},
+        "created_at": created,
+    }
+
+
 @pytest.mark.parametrize(
-    ("claim_actor", "comment_date", "linked_state", "open_refs", "action"),
+    ("hours", "previous", "protection", "action"),
     [
-        ("github-actions[bot]", None, None, set(), "reminder"),
-        ("github-actions[bot]", "2026-01-15T00:00:00Z", None, set(), "release"),
-        ("github-actions[bot]", "2026-01-29T12:00:00Z", None, set(), None),
-        ("github-actions[bot]", None, "OPEN", set(), None),
-        ("github-actions[bot]", None, None, {42}, None),
-        ("owner", None, None, set(), None),
+        (120 - 1 / 3600, False, None, None),
+        (120, False, None, "reminder"),
+        (168 - 1 / 3600, True, None, None),
+        (168, False, None, "release"),
+        (168, False, "draft", None),
+        (168, False, "unverified-link", None),
+        (168, False, "late-link", "release"),
+        (168, False, "late-draft", "release"),
+        (168, False, "other-author", "release"),
+        (168, False, "manual", None),
+        (168, False, "reassigned", None),
+        (168, False, "race", None),
     ],
 )
-def test_inactivity_warns_before_releasing_only_idle_self_claims(
-    claim_actor, comment_date, linked_state, open_refs, action
-):
+def test_assignment_deadline_and_protection(hours, previous, protection, action):
     api = Mock(repo="owner/repo")
     saved = {**issue(alice), "number": 42}
-    event = {
-        "event": "assigned",
-        "id": 123,
-        "assignee": alice,
-        "actor": {"login": claim_actor},
-        "created_at": "2026-01-01T00:00:00Z",
-    }
-    api.request.side_effect = lambda path, method="GET", *args, **kwargs: (
-        [event]
-        if "/timeline" in path
+    events = [claim(actor="owner" if protection == "manual" else "github-actions[bot]")]
+    new_claim = claim("2026-01-07T00:00:00Z", 124)
+    if protection == "reassigned":
+        events.append(new_claim)
+    submitted = (
+        "2026-01-08T00:00:00Z" if protection == "late-draft" else "2026-01-06T00:00:00Z"
+    )
+    pulls = (
+        [
+            {
+                **pull(43, "Fixes #42", bob if protection == "other-author" else alice),
+                "draft": True,
+                "created_at": submitted,
+                "updated_at": (
+                    "2026-01-08T00:00:00Z"
+                    if protection in {"unverified-link", "late-link"}
+                    else submitted
+                ),
+            }
+        ]
+        if protection
+        in {"draft", "unverified-link", "late-link", "late-draft", "other-author"}
         else []
+    )
+    if protection == "late-link":
+        events.append(
+            {
+                "event": "cross-referenced",
+                "created_at": "2026-01-08T00:00:00Z",
+                "source": {
+                    "issue": {
+                        "number": 43,
+                        "pull_request": {},
+                        "repository_url": "https://api.github.com/repos/owner/repo",
+                    }
+                },
+            }
+        )
+    timelines = iter([events, [*events, new_claim] if protection == "race" else events])
+    api.request.side_effect = lambda path, method="GET", *args, **kwargs: (
+        next(timelines)
+        if "/timeline" in path
+        else pulls
         if path.startswith("pulls?")
         else issue()
         if method == "DELETE"
         else saved
     )
     api.linked_prs.return_value = {
-        "nodes": [{"state": linked_state}] if linked_state else [],
+        "nodes": [],
         "pageInfo": {"hasNextPage": False},
     }
     api.comments.return_value = (
         []
-        if not comment_date
+        if not previous
         else [
             {
                 "user": {"login": "github-actions[bot]"},
-                "created_at": comment_date,
                 "body": "<!-- failmatrix:assignment-reminder:123 -->",
             }
         ]
     )
-    now = datetime(2026, 1, 30, tzinfo=UTC)
-    assert MODULE["inactivity"](api, saved, open_refs, now) == (action == "release")
+    now = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(hours=hours)
+    assert MODULE["expire_assignment"](api, saved, pulls, now) == (action == "release")
     if action:
         assert action in api.comment.call_args.args[-1]
+        assert "2026-01-08 00:00:00 UTC" in api.comment.call_args.args[1]
     else:
         api.comment.assert_not_called()
 
