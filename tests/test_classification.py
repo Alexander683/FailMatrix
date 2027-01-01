@@ -294,6 +294,83 @@ def test_classifies_supported_failure_categories(line, category):
     assert len(result.fingerprint) == 64
 
 
+@pytest.mark.parametrize(
+    ("category", "prefix", "message", "near_miss"),
+    [
+        (
+            "dependency",
+            "npm error code EUSAGE\n",
+            "npm error `npm ci` can only install packages when your package.json and "
+            "package-lock.json or npm-shrinkwrap.json are in sync.",
+            "npm error code EUSAGE\nnpm error Usage: npm ci\n"
+            "npm warn package-lock.json is from an older npm version",
+        ),
+        (
+            "dependency",
+            "CMake Error at CMakeLists.txt:18 (find_package):\n"
+            "  Check the CMAKE_PREFIX_PATH for this project.\n\n",
+            '  Could not find a package configuration file provided by "Protobuf"',
+            "CMake Warning at CMakeLists.txt:18 (find_package):\n"
+            '  Could not find a package configuration file provided by "Protobuf"\n'
+            "-- Continuing without Protobuf",
+        ),
+        (
+            "configuration",
+            "________ ERROR collecting tests/test_utils.py ________\n",
+            "import file mismatch:",
+            "________ ERROR collecting tests/test_utils.py ________\n"
+            '"import file mismatch:" is fixture text\n'
+            "!!!!!!!! Interrupted: 1 error during collection !!!!!!!!",
+        ),
+        (
+            "resource",
+            "",
+            "Failed to CreateArtifact: Artifact storage quota has been hit. "
+            "Unable to upload any new artifacts.",
+            "Artifact storage quota usage: 50%\n"
+            "Failed to CreateArtifact: Artifact name already exists.",
+        ),
+        (
+            "dependency",
+            "Collecting demo-dependency==1.2.3\n",
+            "ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE.",
+            "Successfully verified the hashes from the requirements file.",
+        ),
+    ],
+)
+@pytest.mark.parametrize("ansi", [False, True])
+def test_phase_13_patterns_respect_failure_context(
+    category, prefix, message, near_miss, ansi
+):
+    def log(text):
+        if not ansi:
+            return text
+        return "\n".join(f"\x1b[31m{line}\x1b[0m" for line in text.split("\n"))
+
+    result = classify_log(log(prefix + message), "downloaded")
+    assert result.category == category
+    assert result.message == message.strip()
+    assert result.primary_test_id is None
+    assert (
+        result.fingerprint == classify_log(prefix + message, "downloaded").fingerprint
+    )
+    assert classify_log(log(near_miss), "downloaded").category is None
+    warning = prefix + "##[warning]" + message.strip()
+    assert classify_log(log(warning), "downloaded").category is None
+
+
+def test_import_file_mismatch_cannot_inherit_a_previous_test_identity():
+    log = (
+        "______ test_previous ______\n"
+        "______ ERROR collecting tests/test_utils.py ______\n"
+        "import file mismatch:\n"
+    )
+    result = classify_log(log, "downloaded")
+    assert result.category == "configuration"
+    assert result.primary_test_id is None
+    assert classify_log("import file mismatch:", "downloaded").category is None
+
+
 CAPACITY = (
     "Failed to launch runner: failed to create fleet: no capacity for the instance "
     "types (InsufficientInstanceCapacity) (the full error is in the server logs)"
