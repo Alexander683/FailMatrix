@@ -29,9 +29,10 @@ from failmatrix.history.test_results import read_manifest
 app = typer.Typer(
     help="Query and manage saved CI history.", invoke_without_command=True
 )
+_DB_HELP = "Put --db before the subcommand, as in failmatrix history --db PATH status."
 
 
-def _date(value: str) -> int:
+def _date(value: str, option: str) -> int:
     try:
         day = date.fromisoformat(value)
         if day.isoformat() == value:
@@ -40,7 +41,7 @@ def _date(value: str) -> int:
             )
     except ValueError:
         pass
-    raise typer.BadParameter("Use YYYY-MM-DD (UTC).") from None
+    raise typer.BadParameter("Use YYYY-MM-DD (UTC).", param_hint=option) from None
 
 
 def _display_date(value: int | None) -> str | None:
@@ -81,8 +82,8 @@ def history(
         return
     if format not in {"terminal", "json"}:
         raise typer.BadParameter("Use terminal or json.", param_hint="--format")
-    start = _date(since) if since is not None else None
-    end = _date(until) if until is not None else None
+    start = _date(since, "--since") if since is not None else None
+    end = _date(until, "--until") if until is not None else None
     if start is not None and end is not None and start >= end:
         raise typer.BadParameter("--until must follow --since.")
     try:
@@ -108,7 +109,7 @@ def history(
             )
 
 
-@app.command()
+@app.command(epilog=_DB_HELP)
 def init(ctx: typer.Context) -> None:
     """Create or upgrade a history database."""
     try:
@@ -118,11 +119,11 @@ def init(ctx: typer.Context) -> None:
     typer.echo("History database ready.")
 
 
-@app.command()
+@app.command(epilog=_DB_HELP)
 def status(ctx: typer.Context) -> None:
     """Inspect the schema without creating a database."""
     try:
-        version = ctx.obj.status()
+        version = ctx.obj.status(verify_tables=True)
     except HistoryError as error:
         report_error(error)
         return
@@ -133,7 +134,7 @@ def status(ctx: typer.Context) -> None:
     )
 
 
-@app.command("import-test-results")
+@app.command("import-test-results", epilog=_DB_HELP)
 def import_test_results(
     ctx: typer.Context,
     manifest: Annotated[
@@ -165,7 +166,7 @@ def import_test_results(
     typer.echo("Test results imported.")
 
 
-@app.command()
+@app.command(epilog=_DB_HELP)
 def prune(
     ctx: typer.Context,
     before: Annotated[
@@ -179,7 +180,7 @@ def prune(
     """Preview or delete old dated records, keeping undated evidence."""
     if confirm and dry_run:
         raise typer.BadParameter("--confirm conflicts with --dry-run.")
-    cutoff = _date(before)
+    cutoff = _date(before, "--before")
     try:
         _require_initialized(ctx.obj)
         totals = ctx.obj.prune(cutoff, dry_run=not confirm)
@@ -189,7 +190,7 @@ def prune(
     typer.echo(("Deleted: " if confirm else "Would delete: ") + json.dumps(totals))
 
 
-@app.command()
+@app.command(epilog=_DB_HELP)
 def forget(
     ctx: typer.Context,
     repo: Annotated[str | None, typer.Argument(help="Repository OWNER/REPO.")] = None,
