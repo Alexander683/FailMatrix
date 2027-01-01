@@ -4,7 +4,7 @@ on:
   issue_comment:
     types: [created, edited, deleted]
   issues:
-    types: [opened, labeled, assigned, unassigned, closed, reopened]
+    types: [opened, labeled, unlabeled, assigned, unassigned, closed, reopened]
   pull_request_target:
     branches: [main]
     types: [opened, reopened, synchronize, edited, closed, ready_for_review]
@@ -68,3 +68,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CONTRIBUTOR_GOVERNANCE_CUTOFF: ${{ vars.CONTRIBUTOR_GOVERNANCE_CUTOFF }}
+          CONTRIBUTOR_WOCS_ENABLED: ${{ vars.CONTRIBUTOR_WOCS_ENABLED }}

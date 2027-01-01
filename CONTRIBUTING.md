@@ -88,6 +88,15 @@ external tools. Include the commands you ran and their actual results.
   rollout timestamp in UTC (`YYYY-MM-DDTHH:MM:SSZ`). PRs created before
   that cutoff remain warning-only on pushes and reopenings. An unset, invalid,
   or future cutoff keeps all PRs warning-only.
+- WOCS assignments count toward the same three-issue cap and follow the same
+  deadline. Maintainers mark participating issues with `wocs` and one of
+  `level 1`, `level 2` or `level 3`. The bot mirrors these labels to open PRs
+  with one explicit same-repository issue link. It copies a difficulty only
+  when the issue has exactly one level. Maintainers should update the issue
+  to correct its PR labels.
+- After official WOCS acceptance, a maintainer creates those four repository
+  labels and sets the Actions variable `CONTRIBUTOR_WOCS_ENABLED` to `true`.
+  This enables label synchronization independently of the PR closure cutoff.
 - If the change needs an exception, ask the repository owner or a maintainer
   with admin or maintain access. They can comment
   `/eligibility-exception REASON` on the PR and revoke it with

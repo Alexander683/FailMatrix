@@ -24,12 +24,15 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple
+from urllib.parse import quote
 
 BOT = "github-actions[bot]"
 ASSIGNMENT_WINDOW = timedelta(hours=168)
 REMINDER_AGE = timedelta(days=5)
 ELIGIBLE_LABELS = {"good first issue", "help wanted"}
 BLOCKED_LABELS = {"duplicate", "invalid", "wontfix", "question", "blocked"}
+WOCS_LEVELS = {"level 1", "level 2", "level 3"}
+WOCS_LABELS = {"wocs", *WOCS_LEVELS}
 _LOGIN = re.compile(r"[A-Za-z0-9-]{1,39}")
 _INTEREST = re.compile(
     r"^### Contributor interest\s*\n\s*"
@@ -476,6 +479,80 @@ def open_pulls(api: GitHub) -> list[dict[str, Any]]:
     return api.request("pulls?state=open&per_page=100", paginate=True)
 
 
+def sync_wocs_labels(api: GitHub, pulls: list[dict[str, Any]]) -> None:
+    available = {
+        label["name"].casefold(): label["name"]
+        for label in api.request("labels?per_page=100", paginate=True)
+        if not label.get("archived_at")
+    }
+    missing = WOCS_LABELS - available.keys()
+    if missing:
+        raise RuntimeError(
+            f"Create the WOCS repository labels: {', '.join(sorted(missing))}."
+        )
+
+    for pull in pulls:
+        number = pull["number"]
+        current = {
+            label["name"].casefold(): label["name"]
+            for label in pull["labels"]
+            if label["name"].casefold() in WOCS_LABELS
+        }
+        try:
+            refs = issue_links(pull["body"])
+            if len(refs) > 1:
+                continue
+            desired: set[str] = set()
+            verified_ref = set()
+            if refs:
+                target, ref = next(iter(refs))
+                if target in {None, api.repo.casefold()}:
+                    verified_ref.add((api.repo.casefold(), ref))
+                    issue = api.request(f"issues/{ref}")
+                    if "pull_request" not in issue:
+                        labels = {label["name"].casefold() for label in issue["labels"]}
+                        if "wocs" in labels:
+                            desired.add("wocs")
+                            levels = labels & WOCS_LEVELS
+                            if len(levels) == 1:
+                                desired.update(levels)
+            if current.keys() == desired:
+                continue
+            if not native_links_agree(api, number, verified_ref):
+                continue
+            latest = api.request(f"pulls/{number}")
+            if (
+                latest["state"] != "open"
+                or latest["base"]["ref"] != "main"
+                or latest["body"] != pull["body"]
+            ):
+                continue
+            current = {
+                label["name"].casefold(): label["name"]
+                for label in latest["labels"]
+                if label["name"].casefold() in WOCS_LABELS
+            }
+            path = f"issues/{number}/labels"
+            for name in sorted(current.keys() - desired):
+                api.request(f"{path}/{quote(current[name], safe='')}", "DELETE")
+            add = desired - current.keys()
+            if add:
+                api.request(
+                    path, "POST", {"labels": [available[name] for name in sorted(add)]}
+                )
+        except (RuntimeError, subprocess.TimeoutExpired):
+            print(f"PR #{number}: Could not synchronize WOCS labels.")
+
+
+def native_links_agree(api: GitHub, number: int, refs: set[tuple[str, int]]) -> bool:
+    links = api.pr_issue_links(number)
+    return not links["pageInfo"]["hasNextPage"] and all(
+        link
+        and (link["repository"]["nameWithOwner"].casefold(), link["number"]) in refs
+        for link in links["nodes"]
+    )
+
+
 def warn_ineligible(
     api: GitHub,
     pull: dict[str, Any],
@@ -507,17 +584,11 @@ def warn_ineligible(
         if closing:
             if not eligible_for_closure(latest, cutoff):
                 return False
-            links = api.pr_issue_links(number)
             refs = {
                 (target or api.repo.casefold(), ref)
                 for target, ref in issue_links(latest["body"])
             }
-            if links["pageInfo"]["hasNextPage"] or any(
-                not link
-                or (link["repository"]["nameWithOwner"].casefold(), link["number"])
-                not in refs
-                for link in links["nodes"]
-            ):
+            if not native_links_agree(api, number, refs):
                 return False
         return evaluate(api, candidates)[number] == decision
 
@@ -714,6 +785,7 @@ def run(
     event: dict[str, Any],
     now: datetime,
     cutoff: datetime | None = None,
+    wocs_enabled: bool = False,
 ) -> None:
     if mode == "issues":
         if event_name == "issues":
@@ -760,6 +832,8 @@ def run(
     outcomes = evaluate(api, pulls)
     for pr in pulls:
         warn_ineligible(api, pr, outcomes[pr["number"]], cutoff)
+    if wocs_enabled:
+        sync_wocs_labels(api, pulls)
 
 
 def main() -> None:
@@ -772,7 +846,8 @@ def main() -> None:
         raise ValueError("Invalid contributor-management mode.")
     now = datetime.now(UTC)
     cutoff = rollout_cutoff(os.environ.get("CONTRIBUTOR_GOVERNANCE_CUTOFF", ""), now)
-    run(api, mode, os.environ["GITHUB_EVENT_NAME"], event, now, cutoff)
+    wocs_enabled = os.environ.get("CONTRIBUTOR_WOCS_ENABLED") == "true"
+    run(api, mode, os.environ["GITHUB_EVENT_NAME"], event, now, cutoff, wocs_enabled)
 
 
 if __name__ == "__main__":
