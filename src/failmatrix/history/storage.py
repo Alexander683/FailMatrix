@@ -572,6 +572,20 @@ class SQLiteStore:
         )
         outcomes = {}
         with self._connection(write=not dry_run) as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if not dry_run and version >= 2:
+                # Removing a sibling must not make an ambiguous report comparable.
+                db.execute(
+                    """UPDATE test_reports SET context_conflict=1
+                    WHERE context_conflict=0 AND job_id IN (
+                        SELECT sibling.id FROM jobs removed JOIN jobs sibling
+                        ON sibling.attempt_id=removed.attempt_id
+                           AND sibling.name=removed.name
+                        WHERE removed.started_at < ?
+                          AND (sibling.started_at IS NULL OR sibling.started_at >= ?)
+                    )""",
+                    (before, before),
+                )
             for table, condition, params in (
                 ("jobs", jobs, (before,)),
                 ("attempts", attempts, (before, before)),
@@ -584,7 +598,7 @@ class SQLiteStore:
                 )
                 if not dry_run:
                     db.execute(f"DELETE FROM {table} WHERE {condition}", params)
-            if db.execute("PRAGMA user_version").fetchone()[0] >= 3:
+            if version >= 3:
                 if dry_run:
                     # A deleted attempt also removes its PR links. Reuse the
                     # attempt predicate when predicting orphaned revisions.
