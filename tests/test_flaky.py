@@ -145,7 +145,7 @@ def test_confidence_is_deterministic_and_duplicates_do_not_inflate_it(tmp_path):
         until=DATE + 5,
     )
     assert (result["verified_passes"], result["verified_failures"]) == (2, 2)
-    assert result["confidence"] == "high"
+    assert result["confidence"] == "moderate"
     assert result["verdict"] == "suspected_flaky"
     assert result["failure_frequency"] == 0.5
     assert result["evidence"][1]["attempt_url"].endswith("/runs/100/attempts/2")
@@ -154,6 +154,64 @@ def test_confidence_is_deterministic_and_duplicates_do_not_inflate_it(tmp_path):
     assert len(evaluate(store, until=DATE + 2)[0]["evidence"]) == 1
     assert not evaluate(store, test_id=TEST.replace("express", "standard"))
     assert not evaluate(store, workflow="other.yml")
+
+
+def test_two_independent_runs_with_transitions_give_high_confidence(tmp_path):
+    store = SQLiteStore(tmp_path / "history.db")
+    for run in (100, 101):
+        failed = attempt(1, "failure", run=run)
+        passed = attempt(2, "success", run=run)
+        store.save(REPO, [failed, passed])
+        for record, outcome in ((failed, "failed"), (passed, "passed")):
+            result = manifest(tmp_path, payload(record, outcome))
+            store.import_test_results(result)
+            store.import_test_results(result)
+    (result,) = evaluate(store)
+    assert result["verdict"] == "suspected_flaky"
+    assert result["confidence"] == "high"
+    assert (result["verified_passes"], result["verified_failures"]) == (2, 2)
+    assert "across 2 distinct runs" in result["explanation"]
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_prune_keeps_retained_reports_ambiguous(tmp_path, abort):
+    store = SQLiteStore(tmp_path / "history.db")
+    failed = attempt(1, "failure")
+    old_sibling = replace(failed.jobs[0], github_id=999, started_at=DATE - 1)
+    unrelated = replace(failed.jobs[0], github_id=998, name="lint")
+    failed = replace(failed, jobs=(*failed.jobs, old_sibling, unrelated))
+    passed = attempt(2, "success")
+    store.save(REPO, [failed, passed])
+    for record, outcome in (
+        (failed, "failed"),
+        (passed, "passed"),
+        (replace(failed, jobs=(unrelated,)), "passed"),
+    ):
+        store.import_test_results(manifest(tmp_path, payload(record, outcome)))
+
+    before = store.path.read_bytes()
+    assert store.prune(DATE, dry_run=True)["jobs"] == 1
+    assert store.path.read_bytes() == before
+    if abort:
+        with closing(sqlite3.connect(store.path)) as db:
+            db.execute(
+                "CREATE TRIGGER block_prune BEFORE DELETE ON jobs "
+                "BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+            )
+        with pytest.raises(HistoryError):
+            store.prune(DATE, dry_run=False)
+    else:
+        assert store.prune(DATE, dry_run=False)["jobs"] == 1
+
+    with store.test_results() as observations:
+        rows = {row["job_id"]: dict(row) for row in observations}
+    retained = rows[failed.jobs[0].github_id]
+    assert retained["context_conflict"] == int(not abort)
+    assert retained["job_name_count"] == (2 if abort else 1)
+    assert not rows[unrelated.github_id]["context_conflict"]
+    assert not rows[passed.jobs[0].github_id]["context_conflict"]
+    assert retained["outcome"] == "failed"
+    assert {item["verdict"] for item in evaluate(store)} == {"insufficient_evidence"}
 
 
 @pytest.mark.parametrize(
