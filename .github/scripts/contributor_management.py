@@ -26,6 +26,8 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 BOT = "github-actions[bot]"
+ASSIGNMENT_WINDOW = timedelta(hours=168)
+REMINDER_AGE = timedelta(days=5)
 ELIGIBLE_LABELS = {"good first issue", "help wanted"}
 BLOCKED_LABELS = {"duplicate", "invalid", "wontfix", "question", "blocked"}
 _LOGIN = re.compile(r"[A-Za-z0-9-]{1,39}")
@@ -112,7 +114,11 @@ class GitHub:
                           closedByPullRequestsReferences(
                             first:100, includeClosedPrs:true
                           ) {
-                            nodes { state updatedAt }
+                            nodes {
+                              number state createdAt baseRefName
+                              author { login }
+                              repository { nameWithOwner }
+                            }
                             pageInfo { hasNextPage }
                           }
                         }
@@ -128,6 +134,32 @@ class GitHub:
         if data is None:
             raise RuntimeError("Could not verify linked pull requests.")
         return data["closedByPullRequestsReferences"]
+
+    def pr_issue_links(self, number: int) -> dict[str, Any]:
+        owner_name, name = self.repo.split("/")
+        result = self.request(
+            "graphql",
+            "POST",
+            {
+                "query": """
+                    query($owner:String!, $name:String!, $number:Int!) {
+                      repository(owner:$owner, name:$name) {
+                        pullRequest(number:$number) {
+                          closingIssuesReferences(first:100) {
+                            nodes { number repository { nameWithOwner } }
+                            pageInfo { hasNextPage }
+                          }
+                        }
+                      }
+                    }
+                """,
+                "variables": {"owner": owner_name, "name": name, "number": number},
+            },
+        )
+        data = ((result.get("data") or {}).get("repository") or {}).get("pullRequest")
+        if result.get("errors") or not data:
+            raise RuntimeError("Could not verify native issue links.")
+        return data["closingIssuesReferences"]
 
 
 def human(user: dict[str, Any]) -> str | None:
@@ -203,7 +235,15 @@ def assign_issue_author(api: GitHub, number: int) -> None:
         return
     updated = api.request(f"{path}/assignees", "POST", {"assignees": [author]})
     if assignees(updated) == {login}:
-        api.comment(number, f"@{author}, issue #{number} is assigned to you.", marker)
+        claim = bot_claim(assignment_events(api, number), login)
+        if claim and moment(claim["created_at"]) >= moment(latest["created_at"]):
+            deadline = moment(claim["created_at"]) + ASSIGNMENT_WINDOW
+            api.comment(
+                number,
+                f"@{author}, issue #{number} is assigned to you. "
+                f"Submit a linked PR by {deadline_text(deadline)}. Draft PRs count.",
+                marker,
+            )
 
 
 def assignment(api: GitHub, number: int, comment: dict[str, Any]) -> bool:
@@ -402,10 +442,9 @@ def evaluate(api: GitHub, pulls: list[dict[str, Any]]) -> dict[int, Decision]:
                     )
                     warning = (
                         f"Issue {issue_link} is assigned to {names}. Ask a maintainer "
-                        "before taking over. The bot may release self-assignments "
-                        "after 14 days of inactivity and at least one day of notice. "
-                        "Recent contributor activity or an open linked PR keeps it "
-                        "active."
+                        "before taking over. A bot-managed assignment expires "
+                        "after 168 hours unless the assignee submits a qualifying "
+                        "linked PR before the deadline. Drafts count."
                     )
                 outcomes[number] = Decision(
                     False,
@@ -437,13 +476,18 @@ def open_pulls(api: GitHub) -> list[dict[str, Any]]:
     return api.request("pulls?state=open&per_page=100", paginate=True)
 
 
-def warn_ineligible(api: GitHub, pull: dict[str, Any], decision: Decision) -> None:
-    if not decision.warning or not human(pull["user"]):
+def warn_ineligible(
+    api: GitHub,
+    pull: dict[str, Any],
+    decision: Decision,
+    cutoff: datetime | None = None,
+) -> None:
+    if decision.passed or not human(pull["user"]):
         return
     number = pull["number"]
     endpoint = f"pulls/{number}"
 
-    def confirmed() -> bool:
+    def confirmed(*, closing: bool = False) -> bool:
         latest = api.request(endpoint)
         if (
             not human(latest["user"])
@@ -460,44 +504,88 @@ def warn_ineligible(api: GitHub, pull: dict[str, Any], decision: Decision) -> No
             if earlier["state"] != "open" or earlier["base"]["ref"] != "main":
                 return False
             candidates.append(earlier)
+        if closing:
+            if not eligible_for_closure(latest, cutoff):
+                return False
+            links = api.pr_issue_links(number)
+            refs = {
+                (target or api.repo.casefold(), ref)
+                for target, ref in issue_links(latest["body"])
+            }
+            if links["pageInfo"]["hasNextPage"] or any(
+                not link
+                or (link["repository"]["nameWithOwner"].casefold(), link["number"])
+                not in refs
+                for link in links["nodes"]
+            ):
+                return False
         return evaluate(api, candidates)[number] == decision
 
-    # The workflow serializes bot events. Recheck after reading comments, in
-    # case a contributor or maintainer edited the PR or issue during the run.
-    digest = hashlib.sha256(decision.warning.encode()).hexdigest()
-    marker = f"<!-- failmatrix:eligibility-warning:{digest} -->"
     try:
-        if not bot_marker(api.comments(number), marker) and confirmed():
+        closing = False
+        if decision.warning and eligible_for_closure(pull, cutoff):
+            try:
+                closing = confirmed(closing=True)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                pass
+        message = decision.warning or decision.reason
+        digest = hashlib.sha256(message.encode()).hexdigest()
+        action = "closure" if closing else "warning"
+        marker = f"<!-- failmatrix:eligibility-{action}:{digest} -->"
+        if not bot_marker(api.comments(number), marker):
+            if not confirmed(closing=closing):
+                return
             api.comment(
                 number,
-                f"**Contributor eligibility warning**\n\n{decision.warning}",
+                f"**Contributor eligibility {action}**\n\n{message}"
+                + ("\n\nResolve this before reopening the PR." if closing else ""),
                 marker,
             )
+        if closing and confirmed(closing=True):
+            api.request(endpoint, "PATCH", {"state": "closed"})
     except (RuntimeError, subprocess.TimeoutExpired):
-        print(f"PR #{number}: Could not publish the eligibility warning.")
+        print(f"PR #{number}: Could not complete the eligibility action.")
+
+
+def eligible_for_closure(pull: dict[str, Any], cutoff: datetime | None) -> bool:
+    return (
+        cutoff is not None
+        and bool(pull.get("created_at"))
+        and moment(pull["created_at"]) >= cutoff
+        and pull.get("author_association")
+        in {
+            "NONE",
+            "FIRST_TIMER",
+            "FIRST_TIME_CONTRIBUTOR",
+            "CONTRIBUTOR",
+        }
+    )
 
 
 def moment(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def inactivity(
-    api: GitHub, issue: dict[str, Any], open_refs: set[int], now: datetime
-) -> bool:
-    number = issue["number"]
-    if (
-        not eligible(issue)
-        or issue.get("locked")
-        or number in open_refs
-        or len(issue["assignees"]) != 1
-    ):
-        return False
-    author = human(issue["assignees"][0])
-    if not author:
-        return False
-    login = author.casefold()
-    events = api.request(f"issues/{number}/timeline?per_page=100", paginate=True)
-    last_claim = next(
+def rollout_cutoff(value: str, now: datetime) -> datetime | None:
+    if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", value):
+        try:
+            cutoff = moment(value)
+            return cutoff if cutoff <= now else None
+        except ValueError:
+            pass
+    return None
+
+
+def deadline_text(deadline: datetime) -> str:
+    return deadline.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def assignment_events(api: GitHub, number: int) -> list[dict[str, Any]]:
+    return api.request(f"issues/{number}/timeline?per_page=100", paginate=True)
+
+
+def bot_claim(events: list[dict[str, Any]], login: str) -> dict[str, Any] | None:
+    claim = next(
         (
             event
             for event in reversed(events)
@@ -506,58 +594,103 @@ def inactivity(
         ),
         None,
     )
-    # Native maintainer assignments never enter the automated inactivity lifecycle.
     if (
-        not last_claim
-        or last_claim["event"] != "assigned"
-        or (last_claim.get("actor") or {}).get("login") != BOT
+        claim
+        and claim["event"] == "assigned"
+        and (claim.get("actor") or {}).get("login") == BOT
     ):
-        return False
-    active = moment(last_claim["created_at"])
+        return claim
+    return None
+
+
+def protects_assignment(
+    api: GitHub,
+    number: int,
+    login: str,
+    assigned_at: datetime,
+    pulls: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+) -> bool:
+    deadline = assigned_at + ASSIGNMENT_WINDOW
+    candidates = set()
+    for pull in pulls:
+        if (
+            pull["base"]["ref"] == "main"
+            and pull["user"]["login"].casefold() == login
+            and assigned_at <= moment(pull["created_at"]) < deadline
+            and issue_references(pull["body"], api.repo) == {number}
+        ):
+            if moment(pull["updated_at"]) < deadline:
+                return True
+            candidates.add(pull["number"])
+    linked = api.linked_prs(number)
+    if linked["pageInfo"]["hasNextPage"] or None in linked["nodes"]:
+        return True
+    for pull in linked["nodes"]:
+        if (
+            pull["state"] == "OPEN"
+            and pull["baseRefName"] == "main"
+            and pull["repository"]["nameWithOwner"].casefold() == api.repo.casefold()
+            and (pull.get("author") or {}).get("login", "").casefold() == login
+            and assigned_at <= moment(pull["createdAt"]) < deadline
+        ):
+            candidates.add(pull["number"])
+    # A timely PR edited after the deadline may have linked the issue earlier.
+    # Defer release if GitHub supplies no timestamp for that link.
+    linked_at = {}
+    repo_url = f"https://api.github.com/repos/{api.repo}".casefold()
     for event in events:
         source = (event.get("source") or {}).get("issue") or {}
-        if "pull_request" in source:
-            if source["state"] == "open":
-                return False
-            active = max(active, moment(source["updated_at"]))
-        if (event.get("actor") or {}).get("login", "").casefold() == login:
-            active = max(active, moment(event["created_at"]))
-    if now - active < timedelta(days=7):
+        if (
+            event.get("event") == "cross-referenced"
+            and "pull_request" in source
+            and source.get("repository_url", "").casefold() == repo_url
+            and source["number"] in candidates
+        ):
+            when = moment(event["created_at"])
+            linked_at[source["number"]] = min(
+                linked_at.get(source["number"], when), when
+            )
+    return any(linked_at.get(pr, assigned_at) < deadline for pr in candidates)
+
+
+def expire_assignment(
+    api: GitHub, issue: dict[str, Any], pulls: list[dict[str, Any]], now: datetime
+) -> bool:
+    number = issue["number"]
+    if not eligible(issue) or issue.get("locked") or len(issue["assignees"]) != 1:
         return False
-    linked = api.linked_prs(number)
-    if linked["pageInfo"]["hasNextPage"] or any(
-        pr is None or pr["state"] == "OPEN" for pr in linked["nodes"]
+    author = human(issue["assignees"][0])
+    if not author:
+        return False
+    login = author.casefold()
+    events = assignment_events(api, number)
+    claim = bot_claim(events, login)
+    if not claim:
+        return False
+    assigned_at = moment(claim["created_at"])
+    deadline = assigned_at + ASSIGNMENT_WINDOW
+    if now - assigned_at < REMINDER_AGE or protects_assignment(
+        api, number, login, assigned_at, pulls, events
     ):
         return False
-    for pr in linked["nodes"]:
-        active = max(active, moment(pr["updatedAt"]))
-    if now - active < timedelta(days=7):
-        return False
-
-    marker = f"<!-- failmatrix:assignment-reminder:{int(last_claim['id'])} -->"
-    reminder = bot_marker(api.comments(number), marker)
-    if not reminder:
-        api.comment(
-            number,
-            f"@{author}, are you still working on this? An update or linked PR keeps "
-            "the assignment active. We may release it after 14 days of inactivity.",
-            marker,
-        )
-        return False
-    if now - active < timedelta(days=14) or now - moment(
-        reminder["created_at"]
-    ) < timedelta(days=1):
+    if now < deadline:
+        marker = f"<!-- failmatrix:assignment-reminder:{int(claim['id'])} -->"
+        if not bot_marker(api.comments(number), marker):
+            api.comment(
+                number,
+                f"@{author}, submit a linked PR for issue #{number} by "
+                f"{deadline_text(deadline)}. Draft PRs count.",
+                marker,
+            )
         return False
     latest = api.request(f"issues/{number}")
     if assignees(latest) != {login} or not eligible(latest) or latest.get("locked"):
         return False
     # Recheck links and timeline before acting on aged evidence.
-    if (
-        api.request(f"issues/{number}/timeline?per_page=100", paginate=True) != events
-        or api.linked_prs(number) != linked
-        or any(
-            number in issue_references(pr["body"], api.repo) for pr in open_pulls(api)
-        )
+    fresh_events = assignment_events(api, number)
+    if bot_claim(fresh_events, login) != claim or protects_assignment(
+        api, number, login, assigned_at, open_pulls(api), fresh_events
     ):
         return False
     updated = api.request(
@@ -567,14 +700,20 @@ def inactivity(
         return False
     api.comment(
         number,
-        "Released the inactive assignment. The issue is available again.",
-        f"<!-- failmatrix:assignment-release:{int(last_claim['id'])} -->",
+        f"@{author}, your assignment to issue #{number} expired at "
+        f"{deadline_text(deadline)}. The issue is available again.",
+        f"<!-- failmatrix:assignment-release:{int(claim['id'])} -->",
     )
     return True
 
 
 def run(
-    api: GitHub, mode: str, event_name: str, event: dict[str, Any], now: datetime
+    api: GitHub,
+    mode: str,
+    event_name: str,
+    event: dict[str, Any],
+    now: datetime,
+    cutoff: datetime | None = None,
 ) -> None:
     if mode == "issues":
         if event_name == "issues":
@@ -589,21 +728,17 @@ def run(
             if event["action"] == "created" and "pull_request" not in item:
                 assignment(api, item["number"], event["comment"])
         elif event_name in {"schedule", "workflow_dispatch"}:
-            pr_refs = {
-                ref
-                for pr in open_pulls(api)
-                for ref in issue_references(pr["body"], api.repo)
-            }
+            pulls = open_pulls(api)
             candidates = api.request("issues?state=open&per_page=100", paginate=True)
             failed = 0
             for item in candidates:
                 try:
-                    inactivity(api, item, pr_refs, now)
+                    expire_assignment(api, item, pulls, now)
                 except (RuntimeError, subprocess.TimeoutExpired):
                     failed += 1
             if failed:
                 raise RuntimeError(
-                    f"Inactivity could not be verified for {failed} issue(s)."
+                    f"Assignment expiry could not be verified for {failed} issue(s)."
                 )
         return
     if event_name == "issue_comment":
@@ -624,7 +759,7 @@ def run(
     pulls = [pr for pr in open_pulls(api) if pr["base"]["ref"] == "main"]
     outcomes = evaluate(api, pulls)
     for pr in pulls:
-        warn_ineligible(api, pr, outcomes[pr["number"]])
+        warn_ineligible(api, pr, outcomes[pr["number"]], cutoff)
 
 
 def main() -> None:
@@ -635,7 +770,9 @@ def main() -> None:
     mode = sys.argv[1]
     if mode not in {"issues", "eligibility"}:
         raise ValueError("Invalid contributor-management mode.")
-    run(api, mode, os.environ["GITHUB_EVENT_NAME"], event, datetime.now(UTC))
+    now = datetime.now(UTC)
+    cutoff = rollout_cutoff(os.environ.get("CONTRIBUTOR_GOVERNANCE_CUTOFF", ""), now)
+    run(api, mode, os.environ["GITHUB_EVENT_NAME"], event, now, cutoff)
 
 
 if __name__ == "__main__":
