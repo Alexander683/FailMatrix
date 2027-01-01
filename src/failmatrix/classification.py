@@ -46,7 +46,8 @@ _FRAME = re.compile(r'^(?:\s+File ".+", line \d+|\s+at\s+\S.+)')
 _PYTHON_START = ("Traceback", 'File "')
 _PYTEST_FRAME = re.compile(r"^(\S+\.py):(\d+):(?:\s+in\s+(\S+)|\s*[\w.]*Error\b)")
 _NOISE = re.compile(
-    r"^(?:##\[warning\]|::warning\b|warn(?:ing)?(?:\b|:)|npm warn\b|"
+    r"^(?:##\[(?:warning|notice)\]|::(?:warning|notice)\b|"
+    r"warn(?:ing)?(?:\b|:)|npm warn\b|"
     r"retrying\b|will retry\b|attempt \d+/\d+\b|post job cleanup\b|"
     r"process completed with exit code\b|the process .+ failed with exit code\b|"
     r"command (?:failed|exited) with (?:exit code|status)\b|"
@@ -586,7 +587,11 @@ def classify_log(
         if message == "AssertionError" and source_assertion and not summary:
             message = f"AssertionError: {source_assertion}"
         exception = _EXCEPTION.match(message)
-        category = next((name for name, rule in _RULES if rule.search(message)), None)
+        category = (
+            "test"
+            if exception and exception["type"].rsplit(".", 1)[-1] == "AssertionError"
+            else next((name for name, rule in _RULES if rule.search(message)), None)
+        )
         lint_annotation = (
             category is None
             and marked_error

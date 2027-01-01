@@ -90,6 +90,8 @@ def exercise(
     evidence=None,
     parents=None,
     workflows=None,
+    baseline_total=1,
+    baseline_job_total=None,
 ):
     requests = []
     baseline = {
@@ -118,7 +120,7 @@ def exercise(
             if unavailable:
                 return httpx.Response(403)
             return httpx.Response(
-                200, json={"workflow_runs": [baseline], "total_count": 1}
+                200, json={"workflow_runs": [baseline], "total_count": baseline_total}
             )
         if path == f"{ROOT}/commits/{MERGE}" and parents is not None:
             return httpx.Response(
@@ -146,10 +148,10 @@ def exercise(
         if path.endswith("/attempts/1/jobs") and previous is not None:
             return httpx.Response(200, json={"jobs": previous})
         if path.endswith("/jobs"):
-            return httpx.Response(
-                200,
-                json={"jobs": jobs if jobs is not None else [metadata(200, "success")]},
-            )
+            payload = {"jobs": jobs if jobs is not None else [metadata(200, "success")]}
+            if baseline_job_total is not None:
+                payload["total_count"] = baseline_job_total
+            return httpx.Response(200, json=payload)
         if path.endswith("/logs") and logs is not None:
             value = logs[int(path.split("/")[-2])]
             if isinstance(value, int):
@@ -484,6 +486,33 @@ def test_a_skipped_baseline_failure_step_cannot_support_a_pass():
     skipped["steps"][-1]["conclusion"] = "skipped"
     verdict, _ = exercise(jobs=[skipped])
     assert verdict.verdict == "inconclusive"
+
+
+def test_duplicate_step_numbers_cannot_support_baseline_or_rerun():
+    evidence = pr_evidence(rerun=True)
+    baseline = metadata(200, "success")
+    for job in [baseline, *(a.jobs[0].metadata for a in evidence.runs[0].attempts)]:
+        job["steps"][1]["number"] = job["steps"][0]["number"]
+    verdict, _ = exercise(evidence=evidence, jobs=[baseline])
+    assert verdict.verdict == "inconclusive"
+    assert not verdict.pr_reruns
+    assert verdict.baselines[0].relation == "incompatible_execution"
+
+
+@pytest.mark.parametrize("kwargs", [{"baseline_total": 2}, {"baseline_job_total": 2}])
+def test_short_baseline_listing_cannot_support_a_pass(kwargs):
+    verdict, _ = exercise(**kwargs)
+    assert verdict.verdict == "inconclusive"
+    assert any("listing was incomplete" in reason for reason in verdict.reasons)
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_incomplete_pr_job_inventory_cannot_support_attribution(index):
+    evidence = pr_evidence(rerun=True)
+    evidence.runs[0].attempts[index].inventory_complete = False
+    verdict, _ = exercise(evidence=evidence, unavailable=index == 1)
+    assert verdict.verdict == "inconclusive"
+    assert not verdict.pr_reruns
 
 
 @pytest.mark.parametrize(

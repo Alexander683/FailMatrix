@@ -238,7 +238,7 @@ def test_baseline_candidates_are_read_from_second_page():
         metadata = run_metadata(id=20 if page else 10, event="push", head_branch="main")
         return httpx.Response(
             200,
-            json={"workflow_runs": [metadata], "total_count": 12},
+            json={"workflow_runs": [metadata], "total_count": 2},
             headers={} if page else {"Link": '<?page=2>; rel="next"'},
         )
 
