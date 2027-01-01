@@ -89,6 +89,7 @@ def build_report(
         action_required |= run["metadata"].get("conclusion") == "action_required"
         attempts += len(run["attempts"])
         for attempt in run["attempts"]:
+            attempt.pop("inventory_complete")
             jobs += len(attempt["jobs"])
             outcome = attempt["metadata"].get("conclusion")
             action_required |= outcome == "action_required"
