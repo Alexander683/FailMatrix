@@ -101,8 +101,9 @@ Approval gates, cancellations, skipped tests, and errors do not count as passes
 or failures. Reports include source attempt/job links and exclusion reasons.
 
 A failed test followed by an explicit pass in a later comparable attempt of
-the same run yields **suspected flaky**. One transition gives moderate
-confidence; two or more give high confidence. Comparable failures across
+the same run yields **suspected flaky**. Transitions in a single run give
+moderate confidence. High confidence requires a transition in each of at
+least two distinct comparable runs. Comparable failures across
 distinct runs without an observed pass give **recurring failure**. Other
 cases give **insufficient evidence**. Counts and failure frequency describe
 included observations only. Confidence is a deterministic evidence label.
