@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Keep attribution inconclusive when duplicate step numbers or incomplete listings make comparisons ambiguous.
+- Preserve test assertion classifications and ignore informational GitHub Actions notices.
+- Try the failed-step log after a job log stream is interrupted, within existing collection limits.
+
 ## 0.2.0 (2027-01-01)
 
 [PyPI release](https://pypi.org/project/failmatrix/0.2.0/)
