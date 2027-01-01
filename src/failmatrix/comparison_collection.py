@@ -172,6 +172,7 @@ def collect(
     redactor: Redactor,
     *,
     save: bool,
+    save_errors: list[str] | None = None,
 ) -> tuple[list[Revision], list[Observation], list[str]]:
     pending = []
     notes: list[str] = []
@@ -453,5 +454,8 @@ def collect(
                     comparison=(revision, item.links),
                 )
             except HistoryError as error:
-                notes.append(f"PR #{revision.number}: History save failed. {error}")
+                message = f"PR #{revision.number}: History save failed. {error}"
+                notes.append(message)
+                if save_errors is not None:
+                    save_errors.append(message)
     return revisions, observations, notes
