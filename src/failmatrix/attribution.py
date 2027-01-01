@@ -100,6 +100,8 @@ def _steps(job: Job) -> list[tuple[int, str, str]]:
         for step in steps
     ):
         return []
+    if len({step["number"] for step in steps}) != len(steps):
+        return []
     return [(step["number"], step["name"], step["conclusion"]) for step in steps]
 
 
@@ -408,6 +410,10 @@ def attribute_failures(
                 for item in attempt.jobs
                 if item.metadata["id"] == occurrence.job_id
             )
+            if not attempt.inventory_complete:
+                reasons.add("The PR attempt job listing is incomplete.")
+                all_pass = False
+                continue
             source = _pr_execution_sha(evidence, run, sha)
             pr = evidence.pull_request or {}
             merge = pr.get("merge_commit_sha")
@@ -440,6 +446,7 @@ def attribute_failures(
                 if (
                     not _executed_test_failure(job, group)
                     or rerun.number <= attempt.number
+                    or not rerun.inventory_complete
                     or not _same_attempt_configuration(attempt, rerun)
                     or _pr_execution_sha(evidence, Run(rerun.metadata, []), sha)
                     != source
