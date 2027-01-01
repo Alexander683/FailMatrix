@@ -23,6 +23,8 @@
 - Baseline step-log parity and clearer baseline log reasons (#95, #119).
 - `failed_runs_without_checks` single-attempt reporting and boolean metadata rejection in `is_int` (#84, #85).
 - Early stop of attempt collection when the shared collection budget is exhausted (#147).
+- Preserve incomplete test reports across reimports and reject unverifiable job steps before writing imported results (#132, original PR #145, merged in #172).
+- Preserve parameterized pytest identifiers with spaces and nested brackets (#63).
 
 ### Performance
 
@@ -34,7 +36,9 @@
 
 ### CI, tests, and maintenance
 
-- Warning-comment-only contributor management automation (no auto-close, no `contributor-eligibility` commit status publishing, `statuses: write` removed) (#153, #155, #156).
+- Added contributor eligibility warnings, opt-in issue assignment with a three-issue cap, seven-day deadlines with a day-five reminder, and WOCS difficulty label sync. Automatic PR closure requires a maintainer-approved cutoff and grandfathers older PRs (#153, #155, #156, #173–#175).
+- Prevent ambiguous PR references from reserving issues for duplicate checks and retry expiry notices without touching reassigned issues (#176).
+- Document direct pytest JUnit imports and checking the local history schema before initialization. Label changes under `.github/scripts/` as CI work (#169, #170).
 - Expanded test coverage for GitHub uncovered paths and flaky exclusion logic (#99, #166).
 - Added advisory `dependency-audit.yml` workflow, hardened `check_docs.py`, added Apache 2.0 SPDX headers, removed the legacy Gemini review workflow, fixed PR merge thanks comments, and refreshed README documentation (#92, #101, #125, #126, #127, #138, #140).
 
