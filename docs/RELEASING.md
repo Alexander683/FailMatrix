@@ -7,12 +7,11 @@ checkout. See the
 [PyPI listing](https://pypi.org/project/failmatrix/0.1.2/), and the previous
 [v0.1.1 post-release audit](POST_RELEASE_AUDIT.md).
 
-The `pypi` environment currently authorizes exact tags `v0.1.0`, `v0.1.1`, and
-`v0.1.2`. The **Protect Release Tags** ruleset (`30628967`) currently protects
-`refs/tags/v0.1.0` and `refs/tags/v0.1.1` only (`refs/tags/v0.1.2` is not yet
-included).
+The `pypi` environment authorizes exact tags `v0.1.0`, `v0.1.1`, `v0.1.2`, and
+`v0.2.0`. The **Protect Release Tags** ruleset (`30628967`) protects
+`refs/tags/v0.1.0`, `refs/tags/v0.1.1`, and `refs/tags/v0.1.2`.
 
-To protect `v0.1.2` and future releases without blocking authorized tag creation:
+To protect future releases without blocking authorized tag creation:
 
 - Either add each newly released tag (`refs/tags/vX.Y.Z`) to ruleset `30628967`
   **after** cutting the tag, **or** keep the `creation` rule scoped only to
@@ -33,8 +32,8 @@ unpublished PyPI version:
      and the `jobs.build.if` tag guard (`refs/tags/vX.Y.Z`).
    - **Keep `action.yml` pinned to the previously published PyPI version**
      during this stage.
-   - Run the validations in [CONTRIBUTING.md](../CONTRIBUTING.md), build with
-     locked `uv build`, and validate with
+   - Run the validations in [CONTRIBUTING.md](../CONTRIBUTING.md), verify
+     `uv.lock` with `uv lock --check`, build with `uv build`, and validate with
      `uv run --locked --only-group dev twine check --strict dist/*` (on Windows,
      pass the explicit `.whl` and `.tar.gz` paths so `dist/.gitignore` is not
      checked) with no unhashed `pip install`.
