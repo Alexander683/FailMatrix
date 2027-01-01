@@ -72,7 +72,8 @@ def render(report: dict[str, Any], *, markdown: bool) -> str:
             lines.append(f"Also observed outside this verified context in {peers}.")
         if finding["comparable_successful_step_prs"]:
             peers = ", ".join(
-                f"#{number}" for number in finding["comparable_successful_step_prs"]
+                f"#{inline(number)}"
+                for number in finding["comparable_successful_step_prs"]
             )
             lines.append(
                 f"Comparable passing step observed in {peers} "

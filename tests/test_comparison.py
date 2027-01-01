@@ -199,6 +199,33 @@ def test_render_lists_comparable_passing_step_prs(markdown):
     )
 
 
+@pytest.mark.parametrize(
+    "markdown,expected",
+    [
+        (True, r"#2 \# x, #\[y\]\(https\://example.com\)"),
+        (False, "#2 # x, #[y](https://example.com)"),
+    ],
+)
+def test_render_sanitizes_comparable_passing_step_prs(markdown, expected):
+    report = compare(
+        REPO,
+        [1, 2],
+        [revision(1), revision(2)],
+        [observation(1), passing(2)],
+        [],
+    )
+    finding = report["findings"][0]
+    finding["comparable_successful_step_prs"] = ["2\n# x", "[y](https://example.com)"]
+    rendered = comparison_reporting.render(report, markdown=markdown)
+    line = next(
+        row for row in rendered.splitlines() if row.startswith("Comparable passing")
+    )
+    assert line == (
+        f"Comparable passing step observed in {expected} "
+        "(no individual test pass attested)."
+    )
+
+
 @pytest.mark.parametrize("markdown", [True, False])
 def test_render_omits_comparable_passing_line_without_peers(markdown):
     report = compare(
