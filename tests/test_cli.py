@@ -26,6 +26,29 @@ from failmatrix.github import Attempt, Evidence, Job, Run
 runner = CliRunner()
 
 
+@pytest.mark.parametrize(
+    ("args", "option"),
+    [
+        (["history"], "--since"),
+        (["history"], "--until"),
+        (["history", "prune"], "--before"),
+        (["flaky"], "--since"),
+        (["flaky"], "--until"),
+        (["compare", "--repo", "org/repo", "--discover"], "--since"),
+        (["compare", "--repo", "org/repo", "--discover"], "--until"),
+    ],
+)
+def test_invalid_date_names_the_option(args, option, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Invalid dates must be rejected before opening history or GitHub.")
+
+    monkeypatch.setattr(cli.SQLiteStore, "_connection", unexpected)
+    monkeypatch.setattr(cli.httpx, "Client", unexpected)
+    result = runner.invoke(app, [*args, option, "2026-02-30"])
+    assert result.exit_code == 2 and not result.stdout
+    assert option in result.stderr and "YYYY-MM-DD (UTC)" in result.stderr
+
+
 def test_help_lists_commands() -> None:
     result = runner.invoke(app, ["--help"])
 
