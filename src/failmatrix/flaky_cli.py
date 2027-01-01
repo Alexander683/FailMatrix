@@ -46,8 +46,8 @@ def flaky(
         raise typer.BadParameter(
             "Use terminal, markdown, or json.", param_hint="--format"
         )
-    start = _date(since) if since is not None else None
-    end = _date(until) if until is not None else None
+    start = _date(since, "--since") if since is not None else None
+    end = _date(until, "--until") if until is not None else None
     if start is not None and end is not None and start >= end:
         raise typer.BadParameter("--until must follow --since.")
     store = SQLiteStore(db)
