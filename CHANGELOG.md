@@ -7,6 +7,8 @@
 - Keep attribution inconclusive when duplicate step numbers or incomplete listings make comparisons ambiguous.
 - Preserve test assertion classifications and ignore informational GitHub Actions notices.
 - Try the failed-step log after a job log stream is interrupted, within existing collection limits.
+- Report comparison history write failures on stderr and offer `--require-save` for a nonzero exit after printing the report.
+- Verify required tables in `history status`, show where to place `history --db`, and identify invalid repository and date options in CLI errors.
 
 ## 0.2.0 (2027-01-01)
 
