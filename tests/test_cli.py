@@ -17,6 +17,7 @@ import json
 from importlib.metadata import version
 
 import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 
 from failmatrix import cli
@@ -46,7 +47,8 @@ def test_invalid_date_names_the_option(args, option, monkeypatch):
     monkeypatch.setattr(cli.httpx, "Client", unexpected)
     result = runner.invoke(app, [*args, option, "2026-02-30"])
     assert result.exit_code == 2 and not result.stdout
-    assert option in result.stderr and "YYYY-MM-DD (UTC)" in result.stderr
+    error = Text.from_ansi(result.stderr).plain
+    assert option in error and "YYYY-MM-DD (UTC)" in error
 
 
 def test_help_lists_commands() -> None:
