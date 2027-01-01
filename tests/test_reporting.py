@@ -178,6 +178,7 @@ def test_reports_additional_diagnoses_with_truncated_evidence(markdown):
         Evidence(parse_target(URL), runs=[Run(metadata, [Attempt(1, metadata, [job])])])
     )
     encoded = json.loads(json.dumps(report))
+    assert "inventory_complete" not in encoded["runs"][0]["attempts"][0]
     result = encoded["runs"][0]["attempts"][0]["jobs"][0]["classification"]
     assert (
         result["additional_diagnoses"][0]["test_id"]
