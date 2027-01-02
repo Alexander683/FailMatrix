@@ -719,7 +719,6 @@ class SQLiteStore:
         values: list[int | str] = []
         for condition, value in (
             ("r.slug=?", repo),
-            ("n.workflow_path=?", workflow),
             ("o.test_id=?", test_id),
             ("j.started_at>=?", since),
             ("j.started_at<?", until),
@@ -727,6 +726,17 @@ class SQLiteStore:
             if value is not None:
                 conditions.append(condition)
                 values.append(value)
+        if workflow is not None:
+            if "@" in workflow or not workflow:
+                conditions.append("n.workflow_path=?")
+                values.append(workflow)
+            else:
+                prefix = f"{workflow}@"
+                conditions.append(
+                    "(n.workflow_path=? OR "
+                    "(substr(n.workflow_path, 1, ?)=? AND length(n.workflow_path)>?))"
+                )
+                values.extend((workflow, len(prefix), prefix, len(prefix)))
         where = " AND ".join(conditions)
         with self._connection(minimum_version=2) as db:
             yield db.execute(
