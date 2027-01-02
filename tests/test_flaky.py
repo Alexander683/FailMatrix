@@ -688,13 +688,14 @@ def test_duplicate_samples_in_one_attempt_are_excluded():
     assert result["evidence"] == []
 
 
-def test_bare_workflow_filter_matches_ref_qualified_paths_and_keeps_boundaries(
-    tmp_path,
-):
+@pytest.fixture
+def workflow_filter_store(tmp_path):
     store = SQLiteStore(tmp_path / "history.db")
     bare = ".github/workflows/unit_test.yml"
     main_ref = f"{bare}@refs/heads/main"
     other_ref = f"{bare}@refs/heads/release"
+    at_bare = ".github/workflows/build@nightly.yml"
+    at_main_ref = f"{at_bare}@refs/heads/main"
     similar = ".github/workflows/unitXtest.yml@refs/heads/main"
     suffixed = f"{bare}.bak@refs/heads/main"
     other_repo = Repository(124, "other/repo", "public")
@@ -711,21 +712,25 @@ def test_bare_workflow_filter_matches_ref_qualified_paths_and_keeps_boundaries(
                 manifest(tmp_path, payload(rec, outcome, repo=repo))
             )
 
-    # Bare path has only a failure; @refs/heads/main has only a pass.
-    # They must stay separate contexts and never form a flaky transition together.
     save_run(REPO, 100, bare, ["failure"])
     save_run(REPO, 101, main_ref, ["success"])
-    # @refs/heads/release has its own failure -> pass flaky transition.
     save_run(REPO, 102, other_ref, ["failure", "success"])
-    # Similarly named workflows, wildcard-like names, and other repos must stay out.
     save_run(REPO, 103, similar, ["failure", "success"])
     save_run(REPO, 104, suffixed, ["failure", "success"])
     save_run(other_repo, 105, main_ref, ["failure", "success"])
+    save_run(REPO, 106, at_bare, ["failure"])
+    save_run(REPO, 107, at_main_ref, ["failure", "success"])
+    return store
 
-    # Bare workflow filter finds bare and all ref-qualified forms for REPO only.
+
+def test_bare_workflow_filter_matches_ref_qualified_paths(workflow_filter_store):
+    bare = ".github/workflows/unit_test.yml"
+    main_ref = f"{bare}@refs/heads/main"
+    other_ref = f"{bare}@refs/heads/release"
+
     by_workflow = {
         item["workflow"]: item
-        for item in evaluate(store, repo=REPO.slug, workflow=bare)
+        for item in evaluate(workflow_filter_store, repo=REPO.slug, workflow=bare)
     }
     assert set(by_workflow) == {bare, main_ref, other_ref}
     assert by_workflow[bare]["verdict"] == "insufficient_evidence"
@@ -733,10 +738,35 @@ def test_bare_workflow_filter_matches_ref_qualified_paths_and_keeps_boundaries(
     assert by_workflow[other_ref]["verdict"] == "suspected_flaky"
     assert all(item["repository"] == REPO.slug for item in by_workflow.values())
 
-    # Qualified workflow filter remains exact.
-    (exact_main,) = evaluate(store, repo=REPO.slug, workflow=main_ref)
+
+def test_bare_workflow_filename_with_at_matches_ref_qualified_paths(
+    workflow_filter_store,
+):
+    at_bare = ".github/workflows/build@nightly.yml"
+    at_main_ref = f"{at_bare}@refs/heads/main"
+
+    by_workflow = {
+        item["workflow"]: item
+        for item in evaluate(workflow_filter_store, repo=REPO.slug, workflow=at_bare)
+    }
+    assert set(by_workflow) == {at_bare, at_main_ref}
+    assert by_workflow[at_bare]["verdict"] == "insufficient_evidence"
+    assert by_workflow[at_main_ref]["verdict"] == "suspected_flaky"
+
+
+def test_qualified_workflow_filter_stays_exact(workflow_filter_store):
+    main_ref = ".github/workflows/unit_test.yml@refs/heads/main"
+    (exact_main,) = evaluate(workflow_filter_store, repo=REPO.slug, workflow=main_ref)
     assert exact_main["workflow"] == main_ref
     assert exact_main["verdict"] == "insufficient_evidence"
 
-    # Empty workflow filter matches nothing rather than any "@ref" path.
-    assert evaluate(store, repo=REPO.slug, workflow="") == []
+    at_main_ref = ".github/workflows/build@nightly.yml@refs/heads/main"
+    (exact_at_main,) = evaluate(
+        workflow_filter_store, repo=REPO.slug, workflow=at_main_ref
+    )
+    assert exact_at_main["workflow"] == at_main_ref
+    assert exact_at_main["verdict"] == "suspected_flaky"
+
+
+def test_empty_workflow_filter_matches_nothing(workflow_filter_store):
+    assert evaluate(workflow_filter_store, repo=REPO.slug, workflow="") == []

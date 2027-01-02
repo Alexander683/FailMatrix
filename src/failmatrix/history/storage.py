@@ -35,12 +35,22 @@ from failmatrix.history.models import (
 from failmatrix.history.test_results import TestManifest
 
 _APPLICATION_ID = 0x464D4853
+_WORKFLOW_EXTENSIONS = (".yml", ".yaml")
 _MIGRATIONS = ("001_initial.sql", "002_test_outcomes.sql", "003_pr_comparison.sql")
 _HISTORY_TABLES = (
     {"repositories", "runs", "attempts", "jobs", "occurrences"},
     {"test_reports", "test_outcomes"},
     {"pr_revisions", "pr_attempts", "comparison_job_contexts"},
 )
+
+
+def _has_workflow_ref(workflow: str) -> bool:
+    head, sep, tail = workflow.rpartition("@")
+    if not sep:
+        return False
+    if head.lower().endswith(_WORKFLOW_EXTENSIONS):
+        return True
+    return not tail.lower().endswith(_WORKFLOW_EXTENSIONS)
 
 
 def default_db() -> Path:
@@ -727,7 +737,7 @@ class SQLiteStore:
                 conditions.append(condition)
                 values.append(value)
         if workflow is not None:
-            if "@" in workflow or not workflow:
+            if not workflow or _has_workflow_ref(workflow):
                 conditions.append("n.workflow_path=?")
                 values.append(workflow)
             else:
